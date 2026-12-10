@@ -25,7 +25,12 @@
 
 - 编译、测试和依赖安装只能使用仓库内 `.cache/` 的 Node、Rust、Python、Cargo 与 npm 缓存；不得回退到用户级或系统级开发工具链。
 - 代理自行创建的临时测试目录放在项目 `.tmp/`；验证结束后，先确认目标路径和内容，再使用 Windows 回收站 API 清理。禁止使用 `rm`、`del` 或 `Remove-Item` 永久删除。
-- 保留 `.cache/`，它承载工作区固定工具链和缓存。根 `node_modules`、`dist`、SDK `node_modules`、SDK `dist` 与 Python `__pycache__` 等仅为本轮验证生成的产物，应在确认后移入回收站。
+- 用户要求清理本项目时，默认按“只保留纯净 Git 源码”执行：先确保改动已提交，再用 `git status --ignored -s` 核对，将未追踪的临时目录、构建产物、依赖与本地工具链缓存全部移入回收站（不得改动任何 Git 追踪文件）：
+  - 临时与缓存目录：`.tmp/`、`.cache/`、`coverage/`、`.pytest_cache/`、`.mypy_cache/`、`__pycache__/`、`*.tsbuildinfo`
+  - 构建与运行产物：`dist/`、`dist-ssr/`、`src-tauri/target/`、`src-tauri/gen/`、`sdks/python/build/`、`ShardX-Windows/`
+  - 依赖目录：根 `node_modules/`、SDK `node_modules/`、SDK `dist/`、`mcp/node_modules/`
+  - **必须保留**：未跟踪的 `.zcode/` 以及 `.env` / `.env.*` 等本地密钥与环境配置。
+- 清理后核对 `git status --ignored -s` 仅保留上述受保护项（若存在），不触碰仓库外路径；后续恢复本地构建时再重新准备 `.cache/` 工具链与依赖。
 
 ## 已确认的安全与产品边界
 
