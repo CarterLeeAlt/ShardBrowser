@@ -32,6 +32,7 @@
   --radius-sm: 6px;
   --radius:    8px;
   --radius-lg: 12px;
+  --highlight-width: 1px;
   --sidebar-width: var(--layout-sidebar-width);
   --main-padding: var(--main-max-padding);
   --diamond: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
@@ -88,15 +89,15 @@ html, body, #root {
 }
 button, input, select, textarea, code, kbd, pre { font: inherit; }
 /* Paint the focus stroke over the border instead of drawing a second frame. */
-:where(button):focus-visible,
+:where(button, .workspace-restore-preview summary):focus-visible,
 :where(input:not([type="checkbox"], [type="radio"], .port-input), select, textarea):focus,
 .port-list:has(> .port-input:focus),
 .cs-open > .cs-trigger {
-  outline: 2px solid var(--focus-color, var(--accent-hi));
-  outline-offset: -1px;
+  outline: var(--highlight-width) solid var(--focus-color, var(--accent-hi));
+  outline-offset: calc(-1 * var(--highlight-width));
 }
 :where(a, input[type="checkbox"], input[type="radio"]):focus-visible {
-  outline: 2px solid var(--accent-hi);
+  outline: var(--highlight-width) solid var(--accent-hi);
   outline-offset: 2px;
 }
 [aria-invalid="true"] { --focus-color: var(--err); }
@@ -433,16 +434,16 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   flex: 0 0 auto;
   white-space: nowrap;
   background: transparent;
-  border: 0; border-bottom: 2px solid transparent;
+  border: 0; border-bottom: var(--highlight-width) solid transparent;
   color: var(--tx-3);
-  padding: 8px 14px;
+  padding: 8px 14px 9px;
   font-size: var(--text-body); font-weight: var(--font-weight-regular); cursor: pointer;
   display: flex; align-items: center; gap: 6px;
-  transition: color .12s, border-color .12s;
+  transition: color .12s;
 }
 .folder-tab:hover { color: var(--tx-1); }
-.folder-tab.active {
-  color: var(--accent-hi);
+.folder-tab.active { color: var(--accent-hi); }
+.folder-tab.active:not(:focus-visible, .folder-tab-drop) {
   border-bottom-color: var(--accent);
 }
 .tab-count {
@@ -451,15 +452,15 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
 }
 .folder-tab.active .tab-count { background: var(--accent-dim); color: var(--accent-hi); }
 .folder-tab-add {
-  color: var(--tx-3); padding: 8px 12px;
+  color: var(--tx-3); padding-inline: 12px;
 }
 .folder-tab-add:hover { color: var(--accent-hi); }
 /* Highlight a folder tab while a profile is being dragged over it. */
 .folder-tab-drop {
   background: var(--accent-dim) !important;
   color: var(--accent-hi) !important;
-  outline: 1px dashed var(--accent-hi);
-  outline-offset: -2px;
+  outline: var(--highlight-width) dashed var(--accent-hi);
+  outline-offset: calc(-1 * var(--highlight-width));
 }
 /* Keep the folder button itself as the single dnd-kit collision target. */
 .folder-tab > * { pointer-events: none; }
@@ -497,12 +498,11 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
 .row-sort-placeholder { border-top-color: transparent; }
 .row-sort-placeholder > .row,
 .sort-overlay > .row {
-  outline: 1px dashed var(--accent-hi);
-  outline-offset: -1px;
+  outline: var(--highlight-width) dashed var(--accent-hi);
+  outline-offset: calc(-1 * var(--highlight-width));
   background: var(--accent-dim);
   pointer-events: none;
 }
-.row-sort-placeholder:focus-within > .row { outline-width: 2px; outline-offset: -2px; }
 .sort-overlay {
   container-type: inline-size;
   background: var(--bg-1);
@@ -612,11 +612,9 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
 .icon-btn:hover:not(:disabled) {
   background: var(--bg-2);
   color: var(--tx-1);
-  border-color: var(--bd-3);
-  --button-glow: 0 1px 2px #0006, 0 0 0 3px #8b5cf612;
+  border-color: color-mix(in srgb, var(--accent) 17%, var(--bd-3));
 }
 .icon-btn:active:not(:disabled) { transform: translateY(1px); }
-.icon-btn:not(:focus-visible) { box-shadow: var(--button-glow, none); }
 .icon-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -625,12 +623,10 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   background: var(--bg-1);
   color: var(--tx-2);
   border-color: var(--bd-1);
-  box-shadow: none;
 }
 .icon-btn.danger:hover:not(:disabled) {
   color: var(--err);
   border-color: #fb71855e;
-  --button-glow: 0 1px 2px #0006, 0 0 0 3px #fb71851a;
 }
 
 /* btn-ghost / btn-sm that contain an icon + label need the SVG to
@@ -650,13 +646,11 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   background: #fb71851a;
   color: var(--err);
   --focus-color: var(--err);
-  --button-glow: 0 0 0 2px #fb71850d, 0 0 12px -5px #fb718570;
 }
 .btn-launch[data-state="running"]:hover:not(:disabled) {
   color: var(--err);
   background: #fb718530;
   border-color: #fb7185aa;
-  --button-glow: 0 0 0 3px #fb71851a, 0 0 16px -4px #fb718566;
 }
 .btn-launch:is([data-state="starting"], [data-state="stopping"]),
 .btn-launch:is([data-state="starting"], [data-state="stopping"]):hover { color: var(--info); }
@@ -1557,7 +1551,6 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   color: var(--ok);
   background: #4ade8014;
   border-color: #4ade8055;
-  box-shadow: 0 0 0 2px #4ade8010;
 }
 .status-pill.status-failed {
   color: var(--err);
@@ -1568,7 +1561,6 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   color: var(--accent-hi);
   background: var(--accent-dim);
   border-color: #8b5cf680;
-  box-shadow: 0 0 0 2px #8b5cf612;
 }
 /* Unavailable TCP/UDP results use the same clean corner-to-corner diagonal
    slash. A linear-gradient keeps the line antialiased at the pill's natural
@@ -1609,7 +1601,6 @@ button.status-pill.status-link {
 }
 button.status-pill.status-link:hover { filter: brightness(1.08); }
 button.status-pill.status-link:active { transform: translateY(1px); }
-button.status-pill.status-link:focus-visible { box-shadow: none; }
 
 .proxy-location {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
@@ -1998,7 +1989,6 @@ button.status-pill.status-link:focus-visible { box-shadow: none; }
   border-radius: var(--radius);
 }
 .workspace-restore-preview summary { cursor: pointer; padding: 5px 0; }
-.workspace-restore-preview summary:focus-visible { outline: 2px solid var(--accent-hi); }
 .workspace-restore-details ul { padding-inline-start: 20px; }
 .workspace-restore-details li { margin: 6px 0; }
 
