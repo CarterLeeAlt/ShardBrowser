@@ -9,11 +9,6 @@ const MACOS_VERSIONS: &[&str] = &[
 // Sec-CH-UA-Platform-Version reports UniversalApiContract, not the OS build:
 // Windows 10 2004+, Windows 11 21H2, 22H2/23H2, 24H2/25H2 respectively.
 const WINDOWS_VERSIONS: &[&str] = &["10.0.0", "14.0.0", "15.0.0", "19.0.0"];
-const LINUX_VERSIONS: &[&str] = &[
-    "5.15.0", "6.1.0", "6.5.0", "6.6.0", "6.8.0", "6.10.0", "6.11.0", "6.12.0", "6.14.0", "6.15.0",
-    "6.16.0",
-];
-
 fn apple_generation(config: &Map<String, Value>) -> Option<u32> {
     let renderer = config.get("webgl")?.get("renderer")?.as_str()?;
     let rest = &renderer[renderer.find("Apple M")? + 7..];
@@ -53,7 +48,6 @@ pub(crate) fn randomize_platform_version(config: &mut Map<String, Value>) {
             })
             .collect(),
         Some("Windows") => WINDOWS_VERSIONS.to_vec(),
-        Some("Linux") => LINUX_VERSIONS.to_vec(),
         _ => return,
     };
     write_version(
@@ -96,6 +90,7 @@ pub(crate) fn prepare_new(config: &mut Map<String, Value>) {
     if let Some(version) = version {
         write_version(config, &version);
     }
+    crate::template_validation::remove_unsupported_fields(config);
     crate::runtime::prepare_new_identity(config);
 }
 

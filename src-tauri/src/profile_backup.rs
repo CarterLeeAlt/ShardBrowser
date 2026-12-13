@@ -11,7 +11,7 @@
 //! Export omits only known rebuildable browser caches and transient root files;
 //! restore reads every archived entry, including caches from existing backups.
 
-use crate::{cookies, display_order, extensions, fingerprints, process, profile, proxy, store};
+use crate::{cookies, display_order, extensions, process, profile, proxy, store};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -113,7 +113,6 @@ struct PreparedImport {
 #[derive(Clone)]
 struct ImportArtifacts {
     profile_id: String,
-    created_fingerprint_id: Option<String>,
 }
 
 fn zip_options() -> SimpleFileOptions {
@@ -1017,9 +1016,6 @@ fn remove_import_artifacts(artifacts: &ImportArtifacts) -> Result<()> {
     if user_data.exists() {
         fs::remove_dir_all(user_data)?;
     }
-    if let Some(fingerprint_id) = artifacts.created_fingerprint_id.as_deref() {
-        fingerprints::delete(fingerprint_id)?;
-    }
     Ok(())
 }
 
@@ -1145,19 +1141,7 @@ pub(crate) fn import(paths: Vec<String>) -> std::result::Result<ProfileBackupSum
             }
             let mut imported_ids = Vec::with_capacity(prepared.len());
             for (item, restored_proxy_id) in prepared.iter_mut().zip(restored_proxy_ids) {
-                let created_fingerprint_id;
-                let fingerprint_id =
-                    if let Some(existing_id) = crate::infer_gpu_preset_id(&item.profile.config) {
-                        created_fingerprint_id = None;
-                        Some(existing_id)
-                    } else {
-                        let payload = serde_json::to_string(&item.profile.config)?;
-                        let id_hint = format!("restored-{}", &item.backup_id[..8]);
-                        let entry = fingerprints::import(&payload, Some(id_hint))?;
-                        created_fingerprint_id = Some(entry.id.clone());
-                        Some(entry.id)
-                    };
-                item.profile.meta.gpu_preset_id = fingerprint_id;
+                item.profile.meta.gpu_preset_id = crate::infer_gpu_preset_id(&item.profile.config);
                 item.profile.meta.proxy_id = restored_proxy_id.clone();
                 if let Some(proxy_id) = restored_proxy_id.as_ref() {
                     restored_proxies.insert(proxy_id.clone());
@@ -1170,7 +1154,6 @@ pub(crate) fn import(paths: Vec<String>) -> std::result::Result<ProfileBackupSum
 
                 let artifacts = ImportArtifacts {
                     profile_id: item.new_profile_id.clone(),
-                    created_fingerprint_id,
                 };
                 imported.push(artifacts);
 
@@ -1453,7 +1436,6 @@ mod tests {
         assert!(store::backup_path(&path).unwrap().exists());
         remove_import_artifacts(&ImportArtifacts {
             profile_id: "rollback-artifact".into(),
-            created_fingerprint_id: None,
         })
         .unwrap();
         assert_eq!(

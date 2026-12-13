@@ -140,25 +140,32 @@ const text = (v) => ({
   content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 2) }],
 });
 
-const server = new McpServer({ name: "shardx", version: "0.1.0" });
+const toolDefinitions = [];
+const registerTool = (...definition) => toolDefinitions.push(definition);
+
+function createMcpServer() {
+  const server = new McpServer({ name: "shardx", version: "0.1.0" });
+  for (const definition of toolDefinitions) server.tool(...definition);
+  return server;
+}
 
 // ================= API tools =================
 
-server.tool(
+registerTool(
   "list_profiles",
   "List persistent profiles with their running state and CDP endpoint.",
   {},
   async () => text(await api("/profiles")),
 );
 
-server.tool(
+registerTool(
   "get_profile",
   "Get a profile's full stored config by id.",
   { id: z.string() },
   async ({ id }) => text(await api(apiPath("profiles", id))),
 );
 
-server.tool(
+registerTool(
   "new_fingerprint",
   "Generate a fresh uniquified fingerprint (random platform_version, host-aware CPU/RAM, clamped screen). Not persisted.",
   { platform: z.enum(["Windows", "macOS", "Linux"]).optional() },
@@ -168,7 +175,7 @@ server.tool(
 
 const manualDisplayName = z.string().describe("Use only English letters, digits, spaces, and . - _ ( ). Leading and trailing ordinary spaces are removed.");
 
-server.tool(
+registerTool(
   "create_profile",
   "Create a persistent profile. If `fingerprint` is omitted, a new one is generated for `platform` (or the host OS). `proxy` is a string added to the store; `folder` files it.",
   {
@@ -193,7 +200,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "create_temporary_profile",
   "Create a TEMPORARY profile (hidden from the list, auto-deleted on close). Random/specified fingerprint, optional inline proxy string.",
   {
@@ -207,7 +214,7 @@ server.tool(
   async (args) => text(await api("/profiles/temporary", { method: "POST", body: args })),
 );
 
-server.tool(
+registerTool(
   "edit_profile",
   "Edit a profile. Only provided fields change; `fingerprint` replaces it verbatim; folder:'' unfiles; proxy_id:'' unbinds.",
   {
@@ -223,14 +230,14 @@ server.tool(
   async ({ id, ...body }) => text(await api(apiPath("profiles", id), { method: "PATCH", body })),
 );
 
-server.tool(
+registerTool(
   "delete_profile",
   "Move a stopped persistent profile and its complete browser data to the 7-day recycle bin. Temporary profiles are permanently deleted.",
   { id: z.string() },
   async ({ id }) => text(await api(apiPath("profiles", id), { method: "DELETE" })),
 );
 
-server.tool(
+registerTool(
   "start_profile",
   "Launch a profile with CDP. Returns { pid, cdp:{ web_socket_debugger_url, http_url } }. Set headless to run without a window.",
   { id: z.string(), headless: z.boolean().optional() },
@@ -238,7 +245,7 @@ server.tool(
     text(await api(apiPath("profiles", id, "start"), { method: "POST", body: { headless: !!headless } })),
 );
 
-server.tool(
+registerTool(
   "stop_profile",
   "Stop a profile's browser (graceful).",
   { id: z.string() },
@@ -250,20 +257,20 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "list_running",
   "List running profiles with pid and CDP endpoint.",
   {},
   async () => text(await api("/running")),
 );
 
-server.tool("list_fingerprints", "List the fingerprint library entries.", {}, async () =>
+registerTool("list_fingerprints", "List the fingerprint library entries.", {}, async () =>
   text(await api("/fingerprints")),
 );
 
-server.tool("list_folders", "List folder tags.", {}, async () => text(await api("/folders")));
+registerTool("list_folders", "List folder tags.", {}, async () => text(await api("/folders")));
 
-server.tool(
+registerTool(
   "rename_folder",
   "Rename a folder (retags its profiles).",
   { folder: z.string(), name: z.string() },
@@ -271,7 +278,7 @@ server.tool(
     text(await api(apiPath("folders", folder), { method: "PATCH", body: { name } })),
 );
 
-server.tool(
+registerTool(
   "delete_folder",
   "Delete a folder. delete_profiles=true moves persistent profiles to the 7-day recycle bin and deletes temporary profiles; false unfiles them.",
   { folder: z.string(), delete_profiles: z.boolean().optional() },
@@ -284,11 +291,11 @@ server.tool(
     ),
 );
 
-server.tool("list_proxies", "List stored proxies with the latest test snapshot for each current connection. Credentials are omitted.", {}, async () =>
+registerTool("list_proxies", "List stored proxies with the latest test snapshot for each current connection. Credentials are omitted.", {}, async () =>
   text(await api("/proxies")),
 );
 
-server.tool(
+registerTool(
   "add_proxy",
   "Add a proxy to the store. Pass `proxy` as a string (scheme://user:pass@host:port) or explicit fields. Omit or leave `name` blank to use host:port.",
   {
@@ -305,21 +312,21 @@ server.tool(
   async (args) => text(await api("/proxies", { method: "POST", body: args })),
 );
 
-server.tool(
+registerTool(
   "delete_proxy",
   "Delete a stored proxy by id.",
   { id: z.string() },
   async ({ id }) => text(await api(apiPath("proxies", id), { method: "DELETE" })),
 );
 
-server.tool(
+registerTool(
   "export_cookies",
   "Export a profile's cookies (decrypted).",
   { id: z.string() },
   async ({ id }) => text(await api(apiPath("profiles", id, "cookies"))),
 );
 
-server.tool(
+registerTool(
   "import_cookies",
   "Import cookies into a STOPPED profile.",
   { id: z.string(), cookies: z.array(z.any()) },
@@ -327,17 +334,17 @@ server.tool(
     text(await api(apiPath("profiles", id, "cookies"), { method: "POST", body: { cookies } })),
 );
 
-server.tool("list_extensions", "List library extensions, reference counts, and per-item errors.", {}, async () => text(await api("/extensions")));
-server.tool("import_extension", "Import a Manifest V3 folder, CRX, or ZIP from a local path on the launcher host.", { path: z.string() }, async body => text(await api("/extensions", { method: "POST", body })));
-server.tool("delete_extension", "Delete an extension only when no profile or recycle-bin item references it.", { id: z.string() }, async ({ id }) => text(await api(apiPath("extensions", id), { method: "DELETE" })));
-server.tool("list_trash", "List recycled profiles and their 7-day expiry dates.", {}, async () => text(await api("/trash")));
-server.tool("restore_trash", "Restore a recycled profile with its original identity and complete browser data.", { id: z.string() }, async ({ id }) => text(await api(apiPath("trash", id, "restore"), { method: "POST" })));
-server.tool("purge_trash", "Permanently delete one recycle-bin item and its browser data. This cannot be undone.", { id: z.string() }, async ({ id }) => text(await api(apiPath("trash", id), { method: "DELETE" })));
-server.tool("empty_trash", "Permanently delete all recycle-bin items and their browser data. This cannot be undone.", {}, async () => text(await api("/trash", { method: "DELETE" })));
+registerTool("list_extensions", "List library extensions, reference counts, and per-item errors.", {}, async () => text(await api("/extensions")));
+registerTool("import_extension", "Import a Manifest V3 folder, CRX, or ZIP from a local path on the launcher host.", { path: z.string() }, async body => text(await api("/extensions", { method: "POST", body })));
+registerTool("delete_extension", "Delete an extension only when no profile or recycle-bin item references it.", { id: z.string() }, async ({ id }) => text(await api(apiPath("extensions", id), { method: "DELETE" })));
+registerTool("list_trash", "List recycled profiles and their 7-day expiry dates.", {}, async () => text(await api("/trash")));
+registerTool("restore_trash", "Restore a recycled profile with its original identity and complete browser data.", { id: z.string() }, async ({ id }) => text(await api(apiPath("trash", id, "restore"), { method: "POST" })));
+registerTool("purge_trash", "Permanently delete one recycle-bin item and its browser data. This cannot be undone.", { id: z.string() }, async ({ id }) => text(await api(apiPath("trash", id), { method: "DELETE" })));
+registerTool("empty_trash", "Permanently delete all recycle-bin items and their browser data. This cannot be undone.", {}, async () => text(await api("/trash", { method: "DELETE" })));
 
 // ================= CDP browser tools (patchright) =================
 
-server.tool(
+registerTool(
   "browser_navigate",
   "Open a URL in the profile's browser (starts it with CDP if needed). Set headless to launch without a window.",
   { profile_id: z.string(), url: z.string(), headless: z.boolean().optional() },
@@ -348,7 +355,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_evaluate",
   "Run a JavaScript expression in the active page and return the result.",
   { profile_id: z.string(), expression: z.string() },
@@ -359,14 +366,14 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_content",
   "Return the active page's full HTML.",
   { profile_id: z.string() },
   async ({ profile_id }) => text(await (await pageFor(profile_id)).content()),
 );
 
-server.tool(
+registerTool(
   "browser_screenshot",
   "Screenshot the active page (PNG).",
   { profile_id: z.string(), full_page: z.boolean().optional() },
@@ -377,7 +384,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_click",
   "Click the first element matching a CSS selector.",
   { profile_id: z.string(), selector: z.string() },
@@ -388,7 +395,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_fill",
   "Fill an input/textarea matching a CSS selector with text.",
   { profile_id: z.string(), selector: z.string(), text: z.string() },
@@ -399,7 +406,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_current_url",
   "Return the active page's current URL and title.",
   { profile_id: z.string() },
@@ -411,19 +418,19 @@ server.tool(
 
 // ---- navigation ----
 
-server.tool("browser_back", "Go back in history.", { profile_id: z.string() }, async ({ profile_id }) => {
+registerTool("browser_back", "Go back in history.", { profile_id: z.string() }, async ({ profile_id }) => {
   const page = await pageFor(profile_id);
   await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => {});
   return text({ url: page.url() });
 });
 
-server.tool("browser_forward", "Go forward in history.", { profile_id: z.string() }, async ({ profile_id }) => {
+registerTool("browser_forward", "Go forward in history.", { profile_id: z.string() }, async ({ profile_id }) => {
   const page = await pageFor(profile_id);
   await page.goForward({ waitUntil: "domcontentloaded" }).catch(() => {});
   return text({ url: page.url() });
 });
 
-server.tool(
+registerTool(
   "browser_reload",
   "Reload the active page.",
   { profile_id: z.string() },
@@ -436,7 +443,7 @@ server.tool(
 
 // ---- waiting ----
 
-server.tool(
+registerTool(
   "browser_wait_for_selector",
   "Wait until an element matching the selector reaches a state.",
   {
@@ -452,7 +459,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_wait_for_load",
   "Wait for a page load state (load | domcontentloaded | networkidle).",
   { profile_id: z.string(), state: z.enum(["load", "domcontentloaded", "networkidle"]).optional() },
@@ -463,7 +470,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_wait",
   "Wait a fixed number of milliseconds.",
   { profile_id: z.string(), ms: z.number() },
@@ -476,7 +483,7 @@ server.tool(
 
 // ---- reading ----
 
-server.tool(
+registerTool(
   "browser_get_text",
   "Return innerText of the first element matching the selector.",
   { profile_id: z.string(), selector: z.string() },
@@ -486,7 +493,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_get_attribute",
   "Return an attribute of the first element matching the selector.",
   { profile_id: z.string(), selector: z.string(), name: z.string() },
@@ -497,7 +504,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_get_html",
   "Return outerHTML of a selector (or the whole document when omitted).",
   { profile_id: z.string(), selector: z.string().optional() },
@@ -508,7 +515,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_exists",
   "Whether at least one element matches the selector.",
   { profile_id: z.string(), selector: z.string() },
@@ -518,7 +525,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_count",
   "Count elements matching the selector.",
   { profile_id: z.string(), selector: z.string() },
@@ -528,7 +535,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_links",
   "List anchor links on the page as { text, href }.",
   { profile_id: z.string() },
@@ -546,7 +553,7 @@ server.tool(
 
 // ---- interaction ----
 
-server.tool(
+registerTool(
   "browser_type",
   "Type text into an element key-by-key (good for inputs that watch keystrokes).",
   { profile_id: z.string(), selector: z.string(), text: z.string(), delay_ms: z.number().optional() },
@@ -557,7 +564,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_press",
   "Press a keyboard key on the active page (e.g. Enter, Escape, Control+A, ArrowDown).",
   { profile_id: z.string(), key: z.string() },
@@ -568,7 +575,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_hover",
   "Hover the first element matching the selector.",
   { profile_id: z.string(), selector: z.string() },
@@ -579,7 +586,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_select_option",
   "Select an option in a <select> by value (or label).",
   { profile_id: z.string(), selector: z.string(), value: z.string(), by: z.enum(["value", "label"]).optional() },
@@ -591,7 +598,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_set_checkbox",
   "Check or uncheck a checkbox/radio.",
   { profile_id: z.string(), selector: z.string(), checked: z.boolean() },
@@ -602,7 +609,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_focus",
   "Focus the first element matching the selector.",
   { profile_id: z.string(), selector: z.string() },
@@ -613,7 +620,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_scroll",
   "Scroll: to an element (selector) or by a pixel delta (dy / dx).",
   { profile_id: z.string(), selector: z.string().optional(), dy: z.number().optional(), dx: z.number().optional() },
@@ -628,7 +635,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_set_files",
   "Set files on a file <input> (upload).",
   { profile_id: z.string(), selector: z.string(), paths: z.array(z.string()) },
@@ -639,7 +646,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_element_screenshot",
   "Screenshot a single element (PNG).",
   { profile_id: z.string(), selector: z.string() },
@@ -650,7 +657,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_set_viewport",
   "Set the page viewport size.",
   { profile_id: z.string(), width: z.number(), height: z.number() },
@@ -661,7 +668,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_pdf",
   "Render the active page to PDF (headless Chromium only). Returns base64.",
   { profile_id: z.string() },
@@ -672,7 +679,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_get_cookies",
   "Return the browser context's cookies (live, from the running browser).",
   { profile_id: z.string() },
@@ -681,7 +688,7 @@ server.tool(
 
 // ---- tabs ----
 
-server.tool(
+registerTool(
   "browser_list_tabs",
   "List open tabs as { index, url, title, active }.",
   { profile_id: z.string() },
@@ -697,7 +704,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_open_tab",
   "Open a new tab (optionally navigating to a URL) and make it active.",
   { profile_id: z.string(), url: z.string().optional() },
@@ -710,7 +717,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_switch_tab",
   "Make the tab at `index` (from browser_list_tabs) the active one.",
   { profile_id: z.string(), index: z.number() },
@@ -724,7 +731,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_close_tab",
   "Close a tab by index (defaults to the active tab).",
   { profile_id: z.string(), index: z.number().optional() },
@@ -741,7 +748,7 @@ server.tool(
 
 // ---- more reading ----
 
-server.tool(
+registerTool(
   "browser_text",
   "Return the page's visible text (document.body.innerText) — cheap way to read content.",
   { profile_id: z.string() },
@@ -751,7 +758,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_element_state",
   "Element state: count, visible, enabled, checked.",
   { profile_id: z.string(), selector: z.string() },
@@ -769,7 +776,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_bounding_box",
   "Bounding box {x,y,width,height} of an element (or null if not visible).",
   { profile_id: z.string(), selector: z.string() },
@@ -781,7 +788,7 @@ server.tool(
 
 // ---- more waiting ----
 
-server.tool(
+registerTool(
   "browser_wait_for_url",
   "Wait until the page URL matches (glob/substring).",
   { profile_id: z.string(), url: z.string(), timeout_ms: z.number().optional() },
@@ -792,7 +799,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_wait_for_function",
   "Wait until a JS expression evaluates truthy in the page.",
   { profile_id: z.string(), expression: z.string(), timeout_ms: z.number().optional() },
@@ -805,7 +812,7 @@ server.tool(
 
 // ---- more interaction ----
 
-server.tool(
+registerTool(
   "browser_double_click",
   "Double-click an element.",
   { profile_id: z.string(), selector: z.string() },
@@ -815,7 +822,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_right_click",
   "Right-click (context-menu) an element.",
   { profile_id: z.string(), selector: z.string() },
@@ -825,7 +832,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_drag",
   "Drag one element onto another.",
   { profile_id: z.string(), from: z.string(), to: z.string() },
@@ -836,7 +843,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_mouse_click",
   "Click at absolute viewport coordinates (for canvas/maps).",
   { profile_id: z.string(), x: z.number(), y: z.number() },
@@ -846,7 +853,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_scroll_to_bottom",
   "Scroll to the bottom of the page (triggers lazy/infinite load).",
   { profile_id: z.string() },
@@ -859,7 +866,7 @@ server.tool(
 
 // ---- storage / network ----
 
-server.tool(
+registerTool(
   "browser_set_cookies",
   "Add cookies to the browser context (Playwright format: name, value, and domain+path or url).",
   { profile_id: z.string(), cookies: z.array(z.any()) },
@@ -869,7 +876,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_clear_cookies",
   "Clear all cookies in the browser context.",
   { profile_id: z.string() },
@@ -879,7 +886,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_local_storage",
   "Read/write the page's localStorage. action: get | set | remove | clear.",
   {
@@ -907,7 +914,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_set_extra_headers",
   "Set extra HTTP headers sent on every request (e.g. Authorization). Empty object clears.",
   { profile_id: z.string(), headers: z.record(z.string()) },
@@ -917,7 +924,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_dialog",
   "Auto-handle native dialogs (alert/confirm/prompt). action: accept | dismiss | off.",
   { profile_id: z.string(), action: z.enum(["accept", "dismiss", "off"]), prompt_text: z.string().optional() },
@@ -936,7 +943,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_block_resources",
   "Abort matching resource types for speed (image, media, font, stylesheet, script, …). Empty list unblocks.",
   { profile_id: z.string(), types: z.array(z.string()) },
@@ -955,7 +962,7 @@ server.tool(
 
 // ---- frames ----
 
-server.tool(
+registerTool(
   "browser_frames",
   "List the page's frames as { index, name, url }.",
   { profile_id: z.string() },
@@ -965,7 +972,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_frame_evaluate",
   "Evaluate JS inside a frame matched by URL substring or name.",
   { profile_id: z.string(), frame: z.string(), expression: z.string() },
@@ -980,7 +987,7 @@ server.tool(
 
 // ---- scraping helpers ----
 
-server.tool(
+registerTool(
   "browser_get_texts",
   "innerText of ALL elements matching the selector (scrape lists/tables).",
   { profile_id: z.string(), selector: z.string() },
@@ -988,7 +995,7 @@ server.tool(
     text(await (await pageFor(profile_id)).locator(selector).allInnerTexts()),
 );
 
-server.tool(
+registerTool(
   "browser_input_value",
   "Current value of an input / textarea / select.",
   { profile_id: z.string(), selector: z.string() },
@@ -996,7 +1003,7 @@ server.tool(
     text(await loc(await pageFor(profile_id), selector).inputValue({ timeout: TIMEOUT })),
 );
 
-server.tool(
+registerTool(
   "browser_insert_text",
   "Insert text into the focused element (fast; no per-key events).",
   { profile_id: z.string(), text: z.string() },
@@ -1006,7 +1013,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_aria_snapshot",
   "Accessibility-tree snapshot of the page (or a selector) — a compact, agent-friendly view of the UI.",
   { profile_id: z.string(), selector: z.string().optional() },
@@ -1019,7 +1026,7 @@ server.tool(
 
 // ---- network: wait / capture / mock ----
 
-server.tool(
+registerTool(
   "browser_wait_for_response",
   "Wait for a response whose URL matches (glob/substring); returns { url, status }.",
   { profile_id: z.string(), url_pattern: z.string(), timeout_ms: z.number().optional() },
@@ -1030,7 +1037,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_capture_start",
   "Start logging finished network requests for the profile.",
   { profile_id: z.string() },
@@ -1052,7 +1059,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_capture_stop",
   "Stop logging and return the captured requests.",
   { profile_id: z.string() },
@@ -1065,7 +1072,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_mock",
   "Fulfill requests matching a URL glob with a canned response (status/body/content_type).",
   {
@@ -1093,7 +1100,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_unmock",
   "Remove a mock for a pattern (or all mocks when omitted).",
   { profile_id: z.string(), url_pattern: z.string().optional() },
@@ -1117,7 +1124,7 @@ server.tool(
 
 // ---- downloads ----
 
-server.tool(
+registerTool(
   "browser_wait_for_download",
   "Wait for a download to start, save it into `dir`, and return the saved path.",
   { profile_id: z.string(), dir: z.string(), timeout_ms: z.number().optional() },
@@ -1130,7 +1137,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_press_on",
   "Press a key while a specific element is focused (e.g. Enter in a search box).",
   { profile_id: z.string(), selector: z.string(), key: z.string() },
@@ -1140,7 +1147,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_intercept",
   "Modify matching requests in flight: override/add request headers, replace POST data, or abort. Remove with browser_unmock.",
   {
@@ -1169,7 +1176,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   "browser_set_network_conditions",
   "Emulate network via CDP: offline, latency, and throughput (kbps). Omit/false/0 to reset to unlimited.",
   {
@@ -1209,16 +1216,23 @@ if (httpPort) {
   const { StreamableHTTPServerTransport } = await import(
     "@modelcontextprotocol/sdk/server/streamableHttp.js"
   );
+  const { isInitializeRequest } = await import("@modelcontextprotocol/sdk/types.js");
   const { randomUUID } = await import("node:crypto");
   const http = await import("node:http");
 
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: () => randomUUID(),
-  });
-  await server.connect(transport);
+  const sessions = new Map();
+
+  function respondWithError(res, status, code, message) {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
+  }
 
   http
     .createServer((req, res) => {
+      if (req.url?.split("?", 1)[0] !== "/mcp") {
+        respondWithError(res, 404, -32001, "MCP endpoint not found");
+        return;
+      }
       const declaredLength = Number(req.headers["content-length"] ?? 0);
       if (Number.isFinite(declaredLength) && declaredLength > MAX_HTTP_BODY_BYTES) {
         res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
@@ -1248,11 +1262,34 @@ if (httpPort) {
           const raw = Buffer.concat(chunks).toString("utf8");
           parsed = raw ? JSON.parse(raw) : undefined;
         } catch {
-          parsed = undefined;
+          respondWithError(res, 400, -32700, "Invalid JSON");
+          return;
         }
+        const sessionId = req.headers["mcp-session-id"];
+        let transport = sessions.get(sessionId);
+        let initializing = false;
         try {
+          if (!transport) {
+            if (sessionId !== undefined) {
+              respondWithError(res, 404, -32001, "Session not found");
+              return;
+            }
+            if (req.method !== "POST" || !isInitializeRequest(parsed)) {
+              respondWithError(res, 400, -32000, "MCP initialization required");
+              return;
+            }
+            initializing = true;
+            transport = new StreamableHTTPServerTransport({
+              sessionIdGenerator: randomUUID,
+              onsessioninitialized: id => sessions.set(id, transport),
+            });
+            transport.onclose = () => sessions.delete(transport.sessionId);
+            await createMcpServer().connect(transport);
+          }
           await transport.handleRequest(req, res, parsed);
+          if (initializing && !transport.sessionId) await transport.close();
         } catch (e) {
+          if (initializing) await transport?.close();
           if (!res.headersSent) {
             res.writeHead(500, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: String(e) }));
@@ -1264,5 +1301,5 @@ if (httpPort) {
       console.error(`[shardx-mcp] HTTP transport on http://127.0.0.1:${httpPort}/mcp`);
     });
 } else {
-  await server.connect(new StdioServerTransport());
+  await createMcpServer().connect(new StdioServerTransport());
 }

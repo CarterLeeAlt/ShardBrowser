@@ -598,39 +598,90 @@ pub(crate) fn prepare_new_identity(config: &mut serde_json::Map<String, serde_js
     prepare_identity_for_engine(config, &local);
 }
 
+pub(crate) struct IdentityRuntime {
+    desktop_version: String,
+    metadata: Option<RemoteManifest>,
+}
+
+impl IdentityRuntime {
+    #[cfg(test)]
+    pub(crate) fn bundled_for_test() -> Self {
+        let metadata = bundled_manifest();
+        Self {
+            desktop_version: metadata.chromium_version.clone().unwrap(),
+            metadata: Some(metadata),
+        }
+    }
+
+    fn new(local: &Manifest) -> Option<Self> {
+        let desktop_version = effective_installed_version(local)?;
+        let metadata = local
+            .installed_metadata
+            .clone()
+            .filter(|metadata| {
+                metadata.chromium_version.as_deref() == Some(desktop_version.as_str())
+            })
+            .or_else(|| {
+                let bundled = bundled_manifest();
+                (bundled.chromium_version.as_deref() == Some(desktop_version.as_str()))
+                    .then_some(bundled)
+            });
+        Some(Self {
+            desktop_version,
+            metadata,
+        })
+    }
+
+    pub(crate) fn installed() -> Option<Self> {
+        Self::new(&load_manifest())
+    }
+
+    pub(crate) fn normalize(&self, config: &mut serde_json::Map<String, serde_json::Value>) {
+        let android = config
+            .get("navigator")
+            .and_then(|nav| nav.get("platform"))
+            .and_then(serde_json::Value::as_str)
+            == Some("Android");
+        let metadata = self.metadata.as_ref();
+        let chrome = metadata
+            .and_then(|metadata| {
+                if android {
+                    metadata.android_chromium_version.as_deref()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(&self.desktop_version);
+        migrate_descriptor_to(
+            config,
+            chrome,
+            metadata.and_then(|metadata| metadata.grease_brand.as_deref()),
+            metadata.and_then(|metadata| metadata.grease_version.as_deref()),
+        );
+    }
+
+    pub(crate) fn uses_audited_windows_engine(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.windows_snapshot.as_ref())
+            .is_some_and(|snapshot| snapshot.id == "windows-x64-158.0.8127.36-build-3")
+    }
+}
+
 fn prepare_identity_for_engine(
     config: &mut serde_json::Map<String, serde_json::Value>,
     local: &Manifest,
 ) {
-    let bundled = bundled_manifest();
-    let Some(version) = effective_installed_version(local) else {
+    let Some(runtime) = IdentityRuntime::new(local) else {
         return;
     };
-    let metadata = local
-        .installed_metadata
-        .as_ref()
-        .filter(|m| m.chromium_version.as_deref() == Some(version.as_str()))
-        .or_else(|| {
-            (bundled.chromium_version.as_deref() == Some(version.as_str())).then_some(&bundled)
-        });
+    runtime.normalize(config);
     let mobile = config
         .get("navigator")
-        .and_then(|n| n.get("platform"))
-        .and_then(|v| v.as_str())
+        .and_then(|nav| nav.get("platform"))
+        .and_then(serde_json::Value::as_str)
         == Some("Android");
-    let chrome = metadata
-        .and_then(|m| {
-            mobile
-                .then_some(m.android_chromium_version.as_deref())
-                .flatten()
-        })
-        .unwrap_or(&version);
-    migrate_descriptor_to(
-        config,
-        chrome,
-        metadata.and_then(|m| m.grease_brand.as_deref()),
-        metadata.and_then(|m| m.grease_version.as_deref()),
-    );
+    let metadata = runtime.metadata.as_ref();
     if let (Some(tls), Some(target)) = (
         metadata.and_then(|m| m.tls.as_ref()),
         config.get_mut("tls").and_then(|v| v.as_object_mut()),
@@ -653,8 +704,16 @@ fn prepare_identity_for_engine(
             }
         }
     }
-    if let Some(major) = chrome.split('.').next().and_then(|v| v.parse().ok()) {
+    if let Some(major) = runtime
+        .desktop_version
+        .split('.')
+        .next()
+        .and_then(|v| v.parse().ok())
+    {
         crate::fingerprint_identity::add_apple_features(config, major);
+    }
+    if runtime.uses_audited_windows_engine() {
+        crate::template_validation::remove_unavailable_graphics(config);
     }
 }
 
@@ -1220,9 +1279,18 @@ async fn install_snapshot(
                 for entry in fs::read_dir(source)? {
                     let entry = entry?;
                     if entry.path().extension().and_then(|value| value.to_str()) == Some("json") {
-                        let bytes = fs::read(entry.path())?;
+                        let path = entry.path();
+                        let bytes = fs::read(&path)?;
                         let _: serde_json::Map<String, serde_json::Value> =
                             serde_json::from_slice(&bytes)?;
+                        let template = crate::fingerprints::read_template(&path, None)?;
+                        if !template.issues.is_empty() {
+                            eprintln!(
+                                "[runtime] template {} will be unavailable: {}",
+                                template.id,
+                                template.issues.join("; ")
+                            );
+                        }
                         fs::write(staged_fp.join(entry.file_name()), bytes)?;
                         count += 1;
                     }

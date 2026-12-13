@@ -107,29 +107,17 @@ pub async fn launch_profile(
             .await?;
         proxy_udp_ok = check.udp_ok;
         match check.geo {
-            Ok(geo) => {
-                if let Some(warning) =
-                    profile::enforce_session_network_identity(&mut stored, &bound_proxy.id, &geo)?
+            Ok(mut geo) => {
+                let needs_location = !geo_fields_missing(&stored.config, Some(&geo)).is_empty()
+                    || geo.country_code.is_empty();
+                if let Some(snapshot) = needs_location
+                    .then(|| proxy::launch_geo_fallback(bound_proxy, &geo.ip))
+                    .flatten()
                 {
-                    warnings.push(warning);
-                }
-                Some(geo)
-            }
-            Err(geo_error) => {
-                // The shared preflight already proved the exit is alive.
-                let warning = format!(
-                    "geo lookup failed through the proxy exit, but the exit path is alive; launch allowed and the session identity was not re-checked this start (geo lookup error: {geo_error:#})"
-                );
-                eprintln!("[launcher] profile {profile_id}: {warning}");
-                warnings.push(warning);
-                let require_timezone = stored
-                    .config
-                    .get("timezone")
-                    .and_then(|value| value.as_str())
-                    == Some("auto");
-                proxy::launch_geo_fallback(bound_proxy, require_timezone).map(|snapshot| {
-                    warnings.push("Using the last measured exit information for the current proxy configuration.".into());
-                    proxy::GeoInfo {
+                    warnings.push(
+                        "Using the last complete location for the verified proxy exit.".into(),
+                    );
+                    geo = proxy::GeoInfo {
                         ip: snapshot.ip,
                         country: snapshot.country,
                         country_code: snapshot.country_code,
@@ -139,9 +127,16 @@ pub async fn launch_profile(
                         timezone: snapshot.timezone,
                         latitude: snapshot.latitude,
                         longitude: snapshot.longitude,
-                        provider: "cached-snapshot".into(),
-                    }
-                })
+                        provider: snapshot.provider,
+                    };
+                }
+                Some(geo)
+            }
+            Err(error) => {
+                warnings.push(format!(
+                    "Proxy is reachable but its exit location was unavailable: {error:#}"
+                ));
+                None
             }
         }
     } else {
@@ -151,6 +146,13 @@ pub async fn launch_profile(
     // Strip launcher-only fields and resolve "auto" sentinels before serialising.
     let mut raw = stored.config.clone();
     raw.remove("_meta");
+    crate::template_validation::remove_unsupported_fields(&mut raw);
+    if crate::runtime::IdentityRuntime::installed()
+        .is_some_and(|runtime| runtime.uses_audited_windows_engine())
+    {
+        crate::template_validation::remove_unavailable_graphics(&mut raw);
+    }
+    warnings.extend(crate::template_validation::identity_errors(&raw));
     let real_screen = settings::load()?.screen_resolution_mode.as_deref() == Some("real");
     if real_screen {
         // The engine's explicit fingerprint screen takes precedence over its
@@ -164,6 +166,15 @@ pub async fn launch_profile(
             session_geo.as_ref(),
         ))
         .await?;
+    if let Some((entry, geo)) = bound_proxy.as_ref().zip(session_geo.as_ref()) {
+        if !geo.country_code.is_empty() {
+            warnings.extend(profile::enforce_session_network_identity(
+                &mut stored,
+                &entry.id,
+                geo,
+            )?);
+        }
+    }
     // ShardX Browser renders `name` as the blue label in its chrome. Override
     // only this launch-time clone: the launcher-visible NAME remains stored,
     // while profile id, user-data directory, noise seeds, and every actual
@@ -431,114 +442,73 @@ async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
     None
 }
 
-/// Resolve "auto" sentinels in profile JSON. Automatic timezone prefers a
-/// fresh Geo-IP lookup on the current launch path; when that lookup
-/// fails it degrades to the proxy's last successful test
-/// snapshot with a warning instead of blocking the launch, and never falls
-/// back to country tags or host timezone data.
+type BrowserConfig = serde_json::Map<String, serde_json::Value>;
+
+fn auto_fields(config: &BrowserConfig) -> (bool, bool, bool) {
+    (
+        config.get("timezone").and_then(|value| value.as_str()) == Some("auto"),
+        config
+            .get("navigator")
+            .and_then(|value| value.get("language"))
+            .and_then(|value| value.as_str())
+            == Some("auto"),
+        config
+            .get("geolocation")
+            .and_then(|value| value.get("mode"))
+            .and_then(|value| value.as_str())
+            == Some("auto"),
+    )
+}
+
+fn geo_fields_missing(config: &BrowserConfig, geo: Option<&proxy::GeoInfo>) -> Vec<&'static str> {
+    let (timezone, language, location) = auto_fields(config);
+    [
+        (
+            timezone && geo.is_none_or(|geo| geo.timezone.trim().is_empty()),
+            "timezone",
+        ),
+        (
+            language && geo.is_none_or(|geo| geo.country_code.trim().is_empty()),
+            "language",
+        ),
+        (
+            location && geo.is_none_or(|geo| geo.latitude.is_none() || geo.longitude.is_none()),
+            "geolocation",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(missing, field)| missing.then_some(field))
+    .collect()
+}
+
 async fn resolve_auto_fields(
-    cfg: &mut serde_json::Map<String, serde_json::Value>,
+    cfg: &mut BrowserConfig,
     proxy_opt: Option<&proxy::ProxyEntry>,
     preflight_geo: Option<&proxy::GeoInfo>,
 ) -> Result<()> {
-    let want_tz_auto = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
-    let want_lang_auto = cfg
-        .get("navigator")
-        .and_then(|n| n.get("language"))
-        .and_then(|v| v.as_str())
-        == Some("auto");
-    let want_geo_auto = matches!(
-        cfg.get("geolocation")
-            .and_then(|g| g.get("mode"))
-            .and_then(|v| v.as_str()),
-        Some("auto")
-    );
-
+    let (want_tz_auto, want_lang_auto, want_geo_auto) = auto_fields(cfg);
     if !(want_tz_auto || want_lang_auto || want_geo_auto) {
         return Ok(());
     }
-
-    eprintln!(
-        "[launcher] resolving auto fields (tz={} lang={} geo={} proxy={})",
-        want_tz_auto,
-        want_lang_auto,
-        want_geo_auto,
-        proxy_opt
-            .map(|p| format!("{}:{}", p.host, p.port))
-            .unwrap_or_else(|| "(direct)".into()),
-    );
-
-    let geo = match proxy_opt {
-        Some(_) => preflight_geo.cloned(),
-        None => proxy::geo_check_via(None, None)
-            .await
-            .inspect_err(|error| eprintln!("[launcher] direct geo failed: {error}"))
-            .ok(),
+    let direct_geo = if proxy_opt.is_none() {
+        proxy::geo_check_via(None, None).await.ok()
+    } else {
+        None
     };
-    if want_tz_auto
-        && geo
-            .as_ref()
-            .is_none_or(|geo| geo.ip.trim().is_empty() || geo.timezone.trim().is_empty())
-    {
+    let geo = preflight_geo.or(direct_geo.as_ref());
+    let missing = geo_fields_missing(cfg, geo);
+    if !missing.is_empty() {
         let route = proxy_opt
-            .map(|proxy| format!("proxy {}:{}", proxy.host, proxy.port))
-            .unwrap_or_else(|| "the direct network connection".into());
-        anyhow::bail!("automatic timezone detection found no usable exit IP and timezone through {route}; browser launch cancelled");
+            .map(|entry| format!("proxy {}", entry.name))
+            .unwrap_or_else(|| "direct connection".into());
+        anyhow::bail!("Could not resolve auto settings through {route}: {}. Test the connection or set these fields manually.", missing.join(", "));
     }
-    let source = geo.as_ref().map_or("host", |geo| geo.provider.as_str());
-
-    let host_warn = || {
-        if proxy_opt.is_some() {
-            eprintln!(
-                "[launcher] WARNING: proxy is bound but every geo source failed; \
-                 using the LAUNCHER HOST's TZ/locale.  This will leak your real \
-                 timezone — re-test the proxy or set the timezone manually."
-            );
-        }
-    };
-
-    // ---- concrete tz/locale/lat/lng ----
-    let (resolved_tz, resolved_locale, resolved_lat, resolved_lng) = match geo {
-        Some(ref g) => {
-            let tz = if !g.timezone.is_empty() {
-                g.timezone.clone()
-            } else {
-                proxy::country_to_timezone(&g.country_code).to_string()
-            };
-            let locale = proxy::country_to_locale(&g.country_code).to_string();
-            let lat = if g.latitude != 0.0 {
-                Some(g.latitude)
-            } else {
-                None
-            };
-            let lng = if g.longitude != 0.0 {
-                Some(g.longitude)
-            } else {
-                None
-            };
-            (tz, locale, lat, lng)
-        }
-        None => {
-            host_warn();
-            (
-                host_timezone().unwrap_or_else(|| "UTC".into()),
-                host_locale().unwrap_or_else(|| "en-US".into()),
-                None,
-                None,
-            )
-        }
-    };
-
-    eprintln!("[launcher] resolved tz={resolved_tz} locale={resolved_locale} (source={source})");
-
+    let geo = geo.context("missing exit location")?;
     if want_tz_auto {
-        cfg.insert(
-            "timezone".into(),
-            serde_json::Value::String(resolved_tz.clone()),
-        );
+        cfg.insert("timezone".into(), geo.timezone.clone().into());
     }
-
     if want_lang_auto {
+        let resolved_locale = proxy::country_to_locale(&geo.country_code).to_string();
         let base = resolved_locale
             .split('-')
             .next()
@@ -578,19 +548,9 @@ async fn resolve_auto_fields(
     }
 
     if want_geo_auto {
-        if let (Some(lat), Some(lng)) = (resolved_lat, resolved_lng) {
-            cfg.insert(
-                "geolocation".into(),
-                serde_json::json!({
-                    "mode": "manual",
-                    "latitude": lat,
-                    "longitude": lng,
-                    "accuracy": 50.0,
-                }),
-            );
-        } else {
-            cfg.remove("geolocation");
-        }
+        cfg.insert("geolocation".into(), serde_json::json!({
+            "mode": "manual", "latitude": geo.latitude, "longitude": geo.longitude, "accuracy": 50.0,
+        }));
     }
 
     Ok(())
@@ -737,31 +697,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// Read host TZ from /etc/localtime symlink, fall back to $TZ.
-fn host_timezone() -> Option<String> {
-    if let Ok(target) = std::fs::read_link("/etc/localtime") {
-        let path = target.to_string_lossy().into_owned();
-        for prefix in ["/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/"] {
-            if let Some(tz) = path.strip_prefix(prefix) {
-                return Some(tz.to_string());
-            }
-        }
-    }
-    std::env::var("TZ").ok().filter(|s| !s.is_empty())
-}
-
-/// Extract BCP-47 locale from $LANG/$LC_ALL ("en_US.UTF-8" → "en-US").
-fn host_locale() -> Option<String> {
-    for var in ["LANG", "LC_ALL", "LC_MESSAGES"] {
-        if let Ok(v) = std::env::var(var) {
-            let stripped = v.split('.').next().unwrap_or("").replace('_', "-");
-            if stripped.contains('-') {
-                return Some(stripped);
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

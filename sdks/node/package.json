@@ -21,7 +21,7 @@
     "prepublishOnly": "npm run build"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18.17"
   },
   "keywords": [
     "anti-detect",
@@ -50,7 +50,7 @@
     "adm-zip": "^0.6.0",
     "patchright": "^1.49.0",
     "socks-proxy-agent": "^8.0.4",
-    "undici": "^6.27.0"
+    "undici": "^6.29.2"
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.7",

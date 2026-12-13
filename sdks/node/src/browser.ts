@@ -116,14 +116,15 @@ export class Browser {
 
     const parsed: ParsedProxy | null = opts.proxy ? parseProxy(opts.proxy) : null;
 
+    const config = structuredClone(profile.config);
     // ---- pre-launch: auto-resolve, screen strategy, UDP probe ------
     let geo: GeoInfo | null = null;
-    if (hasAutoFields(profile.config)) {
-      geo = await resolveAutoFields(profile.config, parsed);
+    if (hasAutoFields(config)) {
+      geo = await resolveAutoFields(config, parsed);
     }
 
     const mode: ScreenStrategy = opts.screenMode ?? defaultScreenModeFor(profile.platform);
-    applyScreenStrategy(profile.config, mode);
+    applyScreenStrategy(config, mode);
 
     let proxyUdpMs: number | null = null;
     if (parsed && parsed.scheme === "socks5") {
@@ -139,10 +140,10 @@ export class Browser {
     console.log(`[shardx] profile '${profile.id}' → ${udd}`);
     // Keep the spoofed Chrome version coherent with the installed engine,
     // regardless of where the profile config came from (library / file / dict).
-    applyEngineVersion(profile.config, this.runtime.chromiumVersion, this.runtime.greaseBrand, this.runtime.greaseVersion);
-    applyNoiseSeeds(profile.config, profile.id);
+    applyEngineVersion(config, this.runtime.chromiumVersion, this.runtime.greaseBrand, this.runtime.greaseVersion);
+    applyNoiseSeeds(config, profile.id);
     const fpFile = join(udd, "fingerprint.json");
-    atomicWriteFileSync(fpFile, JSON.stringify(profile.config));
+    atomicWriteFileSync(fpFile, JSON.stringify(config));
 
     const argv: string[] = [
       `--fingerprint-profile=${fpFile}`,
@@ -159,6 +160,8 @@ export class Browser {
     if (parsed) {
       argv.push(`--proxy-server=${proxyToArg(parsed)}`);
       argv.push(quicEnabled ? "--enable-quic" : "--disable-quic");
+    } else {
+      argv.push("--no-proxy-server");
     }
     if (webrtcMode === "block") {
       argv.push(

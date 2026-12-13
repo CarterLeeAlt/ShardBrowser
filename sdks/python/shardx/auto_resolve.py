@@ -1,13 +1,7 @@
-"""Resolve `"auto"` sentinels in a profile config — port of
-`resolve_auto_fields` in `src-tauri/src/launch.rs`. Reads the live geo
-(through the bound proxy when present, direct otherwise), falls back to
-the host TZ/locale on failure, then mutates `cfg` in place to write
-concrete timezone / navigator.language / accept_language / languages /
-icu_locale / geolocation values."""
+"""Resolve automatic settings on the selected network route."""
 from __future__ import annotations
 
-import os
-import time
+from ipaddress import ip_address
 from typing import Optional
 
 from .geo import GeoInfo, geo_check_via
@@ -20,34 +14,6 @@ def _country_to_locale(cc: str) -> str:
     table the desktop launcher uses — keep in sync if the Rust side
     ever changes."""
     return _CC_TO_LOCALE.get((cc or "").upper(), "en-US")
-
-
-def _country_to_timezone(cc: str) -> str:
-    """Country → IANA timezone fallback for providers that omit timezone.
-    Ported 1:1 from launcher's Rust `country_to_timezone`."""
-    return _CC_TO_TZ.get((cc or "").upper(), "UTC")
-
-
-_CC_TO_TZ: dict[str, str] = {
-    "US": "America/New_York", "CA": "America/Toronto",
-    "GB": "Europe/London", "UK": "Europe/London",
-    "DE": "Europe/Berlin", "FR": "Europe/Paris", "ES": "Europe/Madrid",
-    "IT": "Europe/Rome", "NL": "Europe/Amsterdam", "PL": "Europe/Warsaw",
-    "PT": "Europe/Lisbon", "RO": "Europe/Bucharest", "RU": "Europe/Moscow",
-    "UA": "Europe/Kyiv", "TR": "Europe/Istanbul", "GR": "Europe/Athens",
-    "CZ": "Europe/Prague", "HU": "Europe/Budapest",
-    "SE": "Europe/Stockholm", "FI": "Europe/Helsinki",
-    "NO": "Europe/Oslo", "DK": "Europe/Copenhagen",
-    "CH": "Europe/Zurich", "AT": "Europe/Vienna",
-    "BR": "America/Sao_Paulo", "AR": "America/Argentina/Buenos_Aires",
-    "MX": "America/Mexico_City",
-    "AU": "Australia/Sydney", "NZ": "Pacific/Auckland",
-    "IN": "Asia/Kolkata", "ID": "Asia/Jakarta", "MY": "Asia/Kuala_Lumpur",
-    "SG": "Asia/Singapore", "TH": "Asia/Bangkok", "VN": "Asia/Ho_Chi_Minh",
-    "CN": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "TW": "Asia/Taipei",
-    "JP": "Asia/Tokyo", "KR": "Asia/Seoul",
-    "IL": "Asia/Jerusalem", "SA": "Asia/Riyadh", "AE": "Asia/Dubai",
-}
 
 
 _CC_TO_LOCALE: dict[str, str] = {
@@ -84,47 +50,7 @@ def has_auto_fields(cfg: dict) -> bool:
     return False
 
 
-def _host_timezone() -> Optional[str]:
-    # `time.tzname` is a tuple like ("EST", "EDT"). The launcher prefers an
-    # IANA name; we use $TZ if it looks like one.
-    tz = os.environ.get("TZ", "").strip()
-    if tz and "/" in tz:
-        return tz
-    # /etc/localtime symlink on Unix.
-    try:
-        target = os.readlink("/etc/localtime")
-        for prefix in ("/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/"):
-            i = target.find(prefix)
-            if i >= 0:
-                return target[i + len(prefix):]
-    except OSError:
-        pass
-    # Fallback to short name from time.tzname (not IANA, but the launcher
-    # also surfaces non-IANA values here).
-    try:
-        names = time.tzname
-        if names and names[0]:
-            return names[0]
-    except Exception:
-        pass
-    return None
-
-
-def _host_locale() -> str:
-    for var in ("LANG", "LC_ALL", "LC_MESSAGES"):
-        v = os.environ.get(var, "")
-        if not v:
-            continue
-        stripped = v.split(".", 1)[0].replace("_", "-")
-        if "-" in stripped:
-            return stripped
-    return "en-US"
-
-
 def resolve_auto_fields(cfg: dict, proxy: Optional[ParsedProxy]) -> Optional[GeoInfo]:
-    """Apply the launcher's "auto" resolution. Returns the GeoInfo that
-    actually fed the resolution (or None when both proxy + direct probes
-    failed and the host fallback was used)."""
     want_tz   = cfg.get("timezone") == "auto"
     want_lang = (cfg.get("navigator") or {}).get("language") == "auto"
     geo_dict  = cfg.get("geolocation") or {}
@@ -132,34 +58,34 @@ def resolve_auto_fields(cfg: dict, proxy: Optional[ParsedProxy]) -> Optional[Geo
     if not (want_tz or want_lang or want_geo):
         return None
 
-    geo: Optional[GeoInfo] = None
-    if proxy is not None:
-        try:
-            geo = geo_check_via(proxy)
-        except Exception:
-            geo = None
-    if geo is None:
-        # Direct fallback (also the path for no-proxy launches).
-        try:
-            geo = geo_check_via(None)
-        except Exception:
-            geo = None
+    def missing(geo: Optional[GeoInfo]) -> list[str]:
+        return [field for field, unavailable in (
+            ("timezone", want_tz and (geo is None or not geo.timezone.strip())),
+            ("language", want_lang and (geo is None or not geo.country_code.strip())),
+            ("geolocation", want_geo and (geo is None or geo.latitude is None or geo.longitude is None)),
+        ) if unavailable]
 
-    if geo is not None:
-        # Timezone: always from API. If the provider didn't return one
-        # (some IPs / providers lack it), fall back to the country-code
-        # table — NOT the host TZ (would leak the launcher's real zone).
-        resolved_tz = geo.timezone or _country_to_timezone(geo.country_code)
-        resolved_locale = _country_to_locale(geo.country_code)
-        lat = geo.latitude if geo.latitude != 0.0 else None
-        lng = geo.longitude if geo.longitude != 0.0 else None
-    else:
-        resolved_tz = _host_timezone() or "UTC"
-        resolved_locale = _host_locale()
-        lat = lng = None
+    def query(provider: str, timeout: float) -> Optional[GeoInfo]:
+        try:
+            geo = geo_check_via(proxy, provider, timeout)
+            ip_address(geo.ip)
+            return geo
+        except Exception:
+            return None
 
+    geo = query("ipwho.is", 2.0)
+    if geo is None or missing(geo):
+        backup = query("ipapi.co", 3.0)
+        if backup is not None and (geo is None or (ip_address(geo.ip) == ip_address(backup.ip) and len(missing(backup)) < len(missing(geo)))):
+            geo = backup
+    if geo is None or missing(geo):
+        route = "the bound proxy" if proxy is not None else "the direct connection"
+        fields = ", ".join(missing(geo))
+        raise RuntimeError(f"Could not resolve automatic settings through {route}: {fields}")
+
+    resolved_locale = _country_to_locale(geo.country_code)
     if want_tz:
-        cfg["timezone"] = resolved_tz
+        cfg["timezone"] = geo.timezone
 
     if want_lang:
         base = resolved_locale.split("-", 1)[0]
@@ -177,14 +103,8 @@ def resolve_auto_fields(cfg: dict, proxy: Optional[ParsedProxy]) -> Optional[Geo
         cfg["icu_locale"] = resolved_locale
 
     if want_geo:
-        if lat is not None and lng is not None:
-            cfg["geolocation"] = {
-                "mode": "manual",
-                "latitude": lat,
-                "longitude": lng,
-                "accuracy": 50.0,
-            }
-        else:
-            cfg.pop("geolocation", None)
+        cfg["geolocation"] = {
+            "mode": "manual", "latitude": geo.latitude, "longitude": geo.longitude, "accuracy": 50.0,
+        }
 
     return geo

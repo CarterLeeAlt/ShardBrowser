@@ -537,6 +537,11 @@ async fn edit_profile(Path(id): Path<String>, Json(body): Json<EditReq>) -> ApiR
             .cloned()
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "`fingerprint` must be an object"))?;
         cfg.remove("_meta");
+        if crate::template_validation::identity_fields(&stored.config)
+            != crate::template_validation::identity_fields(&cfg)
+        {
+            crate::template_validation::check_identity(&cfg).map_err(storage_error)?;
+        }
         stored.config = cfg;
     }
     if let Some(n) = body.name.as_ref() {
@@ -706,6 +711,7 @@ async fn list_fingerprints() -> ApiResult {
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let out: Vec<Value> = all
         .into_iter()
+        .filter(|entry| entry.issues.is_empty())
         .map(|e| {
             json!({
                 "id": e.id,

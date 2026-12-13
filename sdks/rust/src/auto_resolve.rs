@@ -67,55 +67,6 @@ fn country_to_locale(cc: &str) -> &'static str {
     }
 }
 
-fn country_to_timezone(cc: &str) -> &'static str {
-    match cc.to_ascii_uppercase().as_str() {
-        "US" => "America/New_York",
-        "CA" => "America/Toronto",
-        "GB" | "UK" => "Europe/London",
-        "DE" => "Europe/Berlin",
-        "FR" => "Europe/Paris",
-        "ES" => "Europe/Madrid",
-        "IT" => "Europe/Rome",
-        "NL" => "Europe/Amsterdam",
-        "PL" => "Europe/Warsaw",
-        "PT" => "Europe/Lisbon",
-        "RO" => "Europe/Bucharest",
-        "RU" => "Europe/Moscow",
-        "UA" => "Europe/Kyiv",
-        "TR" => "Europe/Istanbul",
-        "GR" => "Europe/Athens",
-        "CZ" => "Europe/Prague",
-        "HU" => "Europe/Budapest",
-        "SE" => "Europe/Stockholm",
-        "FI" => "Europe/Helsinki",
-        "NO" => "Europe/Oslo",
-        "DK" => "Europe/Copenhagen",
-        "CH" => "Europe/Zurich",
-        "AT" => "Europe/Vienna",
-        "BR" => "America/Sao_Paulo",
-        "AR" => "America/Argentina/Buenos_Aires",
-        "MX" => "America/Mexico_City",
-        "AU" => "Australia/Sydney",
-        "NZ" => "Pacific/Auckland",
-        "IN" => "Asia/Kolkata",
-        "ID" => "Asia/Jakarta",
-        "MY" => "Asia/Kuala_Lumpur",
-        "SG" => "Asia/Singapore",
-        "TH" => "Asia/Bangkok",
-        "VN" => "Asia/Ho_Chi_Minh",
-        "CN" => "Asia/Shanghai",
-        "HK" => "Asia/Hong_Kong",
-        "TW" => "Asia/Taipei",
-        "JP" => "Asia/Tokyo",
-        "KR" => "Asia/Seoul",
-        "IL" => "Asia/Jerusalem",
-        "SA" => "Asia/Riyadh",
-        "AE" => "Asia/Dubai",
-        _ => "UTC",
-    }
-}
-
-/// True when the config still carries any unresolved `"auto"` sentinel.
 pub fn has_auto_fields(cfg: &Value) -> bool {
     if cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto") {
         return true;
@@ -139,40 +90,11 @@ pub fn has_auto_fields(cfg: &Value) -> bool {
     false
 }
 
-fn host_timezone() -> Option<String> {
-    if let Ok(tz) = std::env::var("TZ") {
-        let tz = tz.trim().to_string();
-        if tz.contains('/') {
-            return Some(tz);
-        }
-    }
-    if let Ok(target) = std::fs::read_link("/etc/localtime") {
-        let target = target.to_string_lossy();
-        for prefix in ["/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/"] {
-            if let Some(i) = target.find(prefix) {
-                return Some(target[i + prefix.len()..].to_string());
-            }
-        }
-    }
-    None
-}
-
-fn host_locale() -> String {
-    for key in ["LANG", "LC_ALL", "LC_MESSAGES"] {
-        if let Ok(v) = std::env::var(key) {
-            let stripped = v.split('.').next().unwrap_or("").replace('_', "-");
-            if stripped.contains('-') {
-                return stripped;
-            }
-        }
-    }
-    "en-US".to_string()
-}
-
-/// Apply the launcher's "auto" resolution. Returns the `GeoInfo` that fed it,
-/// or `None` when both proxy + direct probes failed and the host fallback was
-/// used (or there was nothing to resolve).
-pub async fn resolve_auto_fields(cfg: &mut Value, proxy: Option<&ParsedProxy>) -> Option<GeoInfo> {
+/// Fill automatic fields from the selected network route.
+pub async fn resolve_auto_fields(
+    cfg: &mut Value,
+    proxy: Option<&ParsedProxy>,
+) -> anyhow::Result<Option<GeoInfo>> {
     let want_tz = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
     let want_lang = cfg
         .get("navigator")
@@ -185,47 +107,66 @@ pub async fn resolve_auto_fields(cfg: &mut Value, proxy: Option<&ParsedProxy>) -
         .and_then(|v| v.as_str())
         == Some("auto");
     if !want_tz && !want_lang && !want_geo {
-        return None;
+        return Ok(None);
     }
 
-    let mut geo: Option<GeoInfo> = None;
-    if let Some(p) = proxy {
-        geo = geo_check_via(Some(p), "ip-api.com").await.ok();
-    }
-    if geo.is_none() {
-        geo = geo_check_via(None, "ip-api.com").await.ok();
-    }
+    use std::net::IpAddr;
+    use std::time::Duration;
 
-    let (resolved_tz, resolved_locale, lat, lng) = match &geo {
-        Some(g) => {
-            let tz = if g.timezone.is_empty() {
-                country_to_timezone(&g.country_code).to_string()
-            } else {
-                g.timezone.clone()
-            };
-            let loc = country_to_locale(&g.country_code).to_string();
-            let lat = if g.latitude != 0.0 {
-                Some(g.latitude)
-            } else {
-                None
-            };
-            let lng = if g.longitude != 0.0 {
-                Some(g.longitude)
-            } else {
-                None
-            };
-            (tz, loc, lat, lng)
-        }
-        None => (
-            host_timezone().unwrap_or_else(|| "UTC".to_string()),
-            host_locale(),
-            None,
-            None,
-        ),
+    let missing = |geo: Option<&GeoInfo>| {
+        [
+            (
+                want_tz && geo.map_or(true, |geo| geo.timezone.trim().is_empty()),
+                "timezone",
+            ),
+            (
+                want_lang && geo.map_or(true, |geo| geo.country_code.trim().is_empty()),
+                "language",
+            ),
+            (
+                want_geo
+                    && geo.map_or(true, |geo| {
+                        geo.latitude.is_none() || geo.longitude.is_none()
+                    }),
+                "geolocation",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(missing, field)| missing.then_some(field))
+        .collect::<Vec<_>>()
     };
-
+    let query = |provider, seconds| async move {
+        tokio::time::timeout(Duration::from_secs(seconds), geo_check_via(proxy, provider))
+            .await
+            .ok()?
+            .ok()
+            .filter(|geo| geo.ip.parse::<IpAddr>().is_ok())
+    };
+    let mut geo = query("ipwho.is", 2).await;
+    if geo.is_none() || !missing(geo.as_ref()).is_empty() {
+        let backup = query("ipapi.co", 3).await.filter(|backup| {
+            geo.as_ref().map_or(true, |first| {
+                first.ip.parse::<IpAddr>().ok() == backup.ip.parse::<IpAddr>().ok()
+                    && missing(Some(backup)).len() < missing(Some(first)).len()
+            })
+        });
+        geo = backup.or(geo);
+    }
+    let fields = missing(geo.as_ref());
+    let Some(geo) = geo.filter(|_| fields.is_empty()) else {
+        let route = if proxy.is_some() {
+            "the bound proxy"
+        } else {
+            "the direct connection"
+        };
+        anyhow::bail!(
+            "Could not resolve automatic settings through {route}: {}",
+            fields.join(", ")
+        );
+    };
+    let resolved_locale = country_to_locale(&geo.country_code).to_string();
     if want_tz {
-        cfg["timezone"] = json!(resolved_tz);
+        cfg["timezone"] = json!(geo.timezone);
     }
 
     if want_lang {
@@ -255,22 +196,10 @@ pub async fn resolve_auto_fields(cfg: &mut Value, proxy: Option<&ParsedProxy>) -
     }
 
     if want_geo {
-        match (lat, lng) {
-            (Some(la), Some(lo)) => {
-                cfg["geolocation"] = json!({
-                    "mode": "manual",
-                    "latitude": la,
-                    "longitude": lo,
-                    "accuracy": 50.0,
-                });
-            }
-            _ => {
-                if let Some(obj) = cfg.as_object_mut() {
-                    obj.remove("geolocation");
-                }
-            }
-        }
+        cfg["geolocation"] = json!({
+            "mode": "manual", "latitude": geo.latitude, "longitude": geo.longitude, "accuracy": 50.0,
+        });
     }
 
-    geo
+    Ok(Some(geo))
 }

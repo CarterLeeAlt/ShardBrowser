@@ -60,7 +60,7 @@ import { TrashView } from "./Trash";
 import { PortableLoginCard, PortableLoginForm, usePortableLogin } from "./PortableLogin";
 import { updateWorkspaceFolders, useWorkspaceBackup, useWorkspaceFolders, WorkspaceBackup, WorkspaceRestoreDetails } from "./WorkspaceBackup";
 
-const OS_PLATFORMS = ["Windows", "macOS", "Linux"] as const;
+const OS_PLATFORMS = ["Windows", "macOS", "Linux", "Android"] as const;
 type OsPlatform = (typeof OS_PLATFORMS)[number];
 
 // Host OS of the launcher window (never spoofed) — drives default OS tab + titlebar.
@@ -467,6 +467,7 @@ type FingerprintEntry = {
   chrome: string;
   gpu: string;
   builtin: boolean;
+  issues: string[];
   payload: any;
 };
 
@@ -759,12 +760,12 @@ function Sidebar({
   };
   useEffect(() => { void refreshListener(); }, []);
   useStoreChanged(refreshListener, ["api"]);
-  const downloadMcp = async () => {
+  const installMcp = async () => {
     setMcpBusy(true);
     try {
-      const p = await invoke<string>("mcp_download");
-      toast.ok(tr("MCP downloaded to {0}", p));
-    } catch (e) { toast.err(tr("MCP download failed: ") + String(e)); }
+      const p = await invoke<string>("mcp_install");
+      toast.ok(tr("MCP installed to {0}", p));
+    } catch (e) { toast.err(tr("MCP installation failed: ") + String(e)); }
     finally { setMcpBusy(false); }
   };
 
@@ -823,8 +824,8 @@ function Sidebar({
           ) : (
             <div className="side-auto-off">{tr("API is not listening")}</div>
           )}
-          <button className="side-auto-btn" onClick={downloadMcp} disabled={mcpBusy}>
-            <Icon.Download size={16} /> {mcpBusy ? tr("Downloading…") : tr("Download MCP server")}
+          <button className="side-auto-btn" onClick={installMcp} disabled={mcpBusy}>
+            <Icon.Download size={16} /> {mcpBusy ? tr("Installing…") : tr("Install MCP server")}
           </button>
           <button
             className="side-auto-btn"
@@ -2197,6 +2198,43 @@ function QuickEditDialog({
   );
 }
 
+type IdentityPreview = {
+  issues: string[];
+  changes: { field: string; current: unknown; proposed: unknown }[];
+  revision: string;
+};
+
+function ProfileIdentityNotice({ id }: { id: string }) {
+  const [preview, setPreview] = useState<IdentityPreview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    invoke<IdentityPreview>("profile_identity_preview", { id }).then(value => {
+      if (active) setPreview(value);
+    }).catch(reason => { if (active) setError(String(reason)); });
+    return () => { active = false; };
+  }, [id]);
+  if (error) return <p className="field-error" role="alert">{error}</p>;
+  if (!preview?.issues.length) return null;
+  const display = (value: unknown) => value == null ? tr("Empty") : typeof value === "string" ? value : JSON.stringify(value);
+  const repair = async () => {
+    const title = tr("Repair browser identity");
+    const details = preview.changes.map(({ field, current, proposed }) =>
+      field + "\n" + tr("Current") + " " + display(current) + "\n" + tr("Proposed") + " " + display(proposed));
+    if ((await confirmModal({ title, message: details.join("\n\n"), confirmLabel: title })) !== true) return;
+    try {
+      await invoke("profile_repair_identity", { id, expectedRevision: preview.revision });
+      setPreview(null);
+      toast.ok(tr("Browser identity repaired. Reopen the editor to load the updated values."));
+    } catch (reason) { setError(String(reason)); }
+  };
+  return <div className="field-error">
+    <strong>{tr("Browser identity conflict")}</strong>
+    <ul>{preview.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>
+    {preview.changes.length > 0 && <button type="button" className="btn-sm btn-ghost" onClick={repair}>{tr("Repair browser identity")}</button>}
+  </div>;
+}
+
 // ---- inline editor ----
 
 function InlineEditor({
@@ -2230,7 +2268,7 @@ function InlineEditor({
     (currentFp?.platform as OsPlatform) ?? HOST_OS
   );
   const gpusForOs = useMemo(
-    () => fingerprints.filter((fp) => fp.platform === osFilter),
+    () => fingerprints.filter((fp) => fp.platform === osFilter && !fp.issues.length),
     [fingerprints, osFilter],
   );
 
@@ -2238,7 +2276,7 @@ function InlineEditor({
   const setGpu = async (id: string, fromRecommendation = false) => {
     if (!fromRecommendation) gpuRecommendationRequest.current += 1;
     const fp = fingerprints.find((x) => x.id === id);
-    if (!fp) return;
+    if (!fp || fp.issues.length) return;
     const nav = fp.payload?.navigator ?? {};
     const request = ++gpuPickRequest.current;
     let picks: PresetEnrichPicks;
@@ -2273,8 +2311,7 @@ function InlineEditor({
 
   const setRecommendedGpu = async (os: OsPlatform, replaceCurrent: boolean) => {
     const request = ++gpuRecommendationRequest.current;
-    const pool = fingerprints.filter((fp) => fp.platform === os);
-    const fallbackPool = pool.length > 0 ? pool : fingerprints;
+    const fallbackPool = fingerprints.filter((fp) => fp.platform === os && !fp.issues.length);
     try {
       const id = await invoke<string>("fingerprint_recommend", { platform: os });
       if (request !== gpuRecommendationRequest.current) return;
@@ -2333,6 +2370,12 @@ function InlineEditor({
       void setRecommendedGpu(os, true);
     }
   };
+
+  const templateError = (!f.id || (currentFp && currentFp.platform !== osFilter))
+    && !gpusForOs.some((entry) => entry.id === f.gpu_preset_id)
+    ? tr("Choose an available template for the selected platform")
+    : null;
+  const saveError = nameError ?? templateError;
 
   const hardwareConfigs =
     hardwareSource?.presetId === f.gpu_preset_id ? hardwareSource.configs : [];
@@ -2408,7 +2451,8 @@ function InlineEditor({
             options={gpusForOs.map((g) => ({ value: g.id, label: g.label }))}
           />
 
-          <Field label={tr("User-Agent")} value={f.user_agent} onChange={(v) => u("user_agent", v)} mono />
+          <Field label={tr("User-Agent")} value={f.user_agent} mono />
+          {f.id && <ProfileIdentityNotice id={f.id} />}
 
           <div className="form-row">
             <SelectField
@@ -2542,7 +2586,7 @@ function InlineEditor({
           onClick={() => setExtensionsOpen((open) => !open)}
         >{tr("Manage extensions")}</button>}
         <button className="btn-ghost" onClick={onCancel}>{tr("Cancel")}</button>
-        <button className="btn-primary" onClick={onSave} disabled={nameError != null} title={nameError ?? undefined}>
+        <button className="btn-primary" onClick={onSave} disabled={busy || saveError != null} title={saveError ?? undefined}>
           {f.id ? <Save /> : <Plus />} {busy ? tr("Saving…") : f.id ? tr("Save changes") : tr("Create profile")}
         </button>
       </div>
@@ -2580,7 +2624,7 @@ function NativeSelectField({ label, ...props }: ComponentPropsWithoutRef<"select
 type FieldProps = {
   label: string;
   value: string;
-  onChange: (v: string) => void;
+  onChange?: (v: string) => void;
   type?: string;
   placeholder?: string;
   mono?: boolean;
@@ -2597,7 +2641,8 @@ function Field({ label, value, onChange, type = "text", placeholder, mono, error
         value={value}
         placeholder={placeholder}
         aria-invalid={error ? true : undefined}
-        onChange={(e) => onChange(e.target.value)}
+        readOnly={!onChange}
+        onChange={onChange ? (e) => onChange(e.target.value) : undefined}
       />
       {error && <span className="field-error">{error}</span>}
     </label>
@@ -2871,8 +2916,8 @@ type ProxyTestSnapshot = {
   city: string;
   isp: string;
   timezone: string;
-  latitude: number;
-  longitude: number;
+  latitude: number | null;
+  longitude: number | null;
   tcp_ms: number | null;
   tcp_error: string | null;
   udp_ms: number | null;
@@ -4072,8 +4117,12 @@ function LibraryGroups({
                   {t.chrome && <span className="library-tag">Chrome {t.chrome}</span>}
                 </header>
                 <p className="muted small">{t.gpu || "—"}</p>
+                {t.issues.length > 0 && <div className="field-error">
+                  <strong>{tr("Template unavailable")}</strong>
+                  <ul>{t.issues.map((issue) => <li key={issue}>{issue}</li>)}</ul>
+                </div>}
                 <footer className="library-card-foot">
-                  <button className="btn-sm btn-ghost" onClick={() => onUse(t.id)}><Plus /> {tr("Create environment from this template")}</button>
+                  <button className="btn-sm btn-ghost" disabled={t.issues.length > 0} onClick={() => onUse(t.id)}><Plus /> {tr("Create environment from this template")}</button>
                   {t.builtin
                     ? <span className="library-tag">{tr("built-in")}</span>
                     : <button className="icon-btn danger" onClick={() => onRemove(t.id)} title={tr("Delete template")} aria-label={tr("Delete template")}><Trash /></button>}
@@ -4685,13 +4734,13 @@ function SettingsView({ workspaceBackup, portableLogin }: {
   };
 
   const [mcpBusy, setMcpBusy] = useState(false);
-  // Download MCP server source into the portable app data directory.
-  const downloadMcp = async () => {
+  // Install MCP server source into the portable app data directory.
+  const installMcp = async () => {
     setMcpBusy(true);
     try {
-      const path = await invoke<string>("mcp_download");
-      toast.ok(tr("MCP downloaded to {0}", path));
-    } catch (e) { toast.err(tr("MCP download failed: ") + String(e)); }
+      const path = await invoke<string>("mcp_install");
+      toast.ok(tr("MCP installed to {0}", path));
+    } catch (e) { toast.err(tr("MCP installation failed: ") + String(e)); }
     finally { setMcpBusy(false); }
   };
   const save = async () => {
@@ -4818,9 +4867,9 @@ function SettingsView({ workspaceBackup, portableLogin }: {
       <div className="card settings-card">
         <h3>{tr("MCP server")}</h3>
         <p className="muted">
-           {tr("The MCP server source is downloaded to shardx-launcher/mcp in the portable data directory. Follow the included README to install dependencies with Node.js and register the server with your MCP client.")} </p>
-        <button className="btn-ghost" onClick={downloadMcp} disabled={mcpBusy}>
-          <Icon.Download size={16} /> {mcpBusy ? tr("Downloading…") : tr("Download MCP server")}
+           {tr("The MCP server files are installed to shardx-launcher/mcp in the portable data directory. Follow the included README to install dependencies with Node.js and register the server with your MCP client.")} </p>
+        <button className="btn-ghost" onClick={installMcp} disabled={mcpBusy}>
+          <Icon.Download size={16} /> {mcpBusy ? tr("Installing…") : tr("Install MCP server")}
         </button>
       </div>
 

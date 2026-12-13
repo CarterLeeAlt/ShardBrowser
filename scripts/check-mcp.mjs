@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { Client } from "../mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { StdioClientTransport } from "../mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js";
+import { StreamableHTTPClientTransport } from "../mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js";
 
 const requests = [];
 const proxies = [{ id: "proxy", latest_test: { ip: "203.0.113.7", tcp_ms: 86, last_seen: "@1700000000" } }];
@@ -107,4 +110,48 @@ try {
 } finally {
   await client.close();
   await new Promise(resolve => api.close(resolve));
+}
+
+const reservation = createServer();
+await new Promise(resolve => reservation.listen(0, "127.0.0.1", resolve));
+const port = reservation.address().port;
+await new Promise(resolve => reservation.close(resolve));
+const httpServer = spawn(process.execPath, [fileURLToPath(new URL("../mcp/index.js", import.meta.url))], {
+  env: { ...process.env, MCP_HTTP_PORT: String(port), SHARDX_TOKEN: "test-token" },
+  stdio: ["ignore", "ignore", "pipe"],
+});
+const exited = once(httpServer, "exit");
+const timeout = setTimeout(() => httpServer.kill(), 10_000);
+const endpoint = new URL(`http://127.0.0.1:${port}/mcp`);
+const sessions = [];
+async function openSession() {
+  const session = new Client({ name: "http-session-regression", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(endpoint);
+  sessions.push({ session, transport });
+  await session.connect(transport);
+  return { session, transport };
+}
+try {
+  await Promise.race([
+    new Promise(resolve => httpServer.stderr.on("data", chunk => {
+      if (chunk.toString().includes("HTTP transport on")) resolve();
+    })),
+    exited.then(() => { throw new Error("MCP HTTP process exited during startup"); }),
+  ]);
+  const [first, second] = await Promise.all([openSession(), openSession()]);
+  assert.ok(first.transport.sessionId);
+  assert.ok(second.transport.sessionId);
+  assert.notEqual(first.transport.sessionId, second.transport.sessionId);
+  const expected = (await first.session.listTools()).tools.length;
+  assert.ok(expected > 0);
+  await first.transport.terminateSession();
+  assert.equal((await second.session.listTools()).tools.length, expected);
+  const reconnected = await openSession();
+  assert.equal((await reconnected.session.listTools()).tools.length, expected);
+  console.log("MCP HTTP regression passed: concurrent clients, session termination and reconnection.");
+} finally {
+  clearTimeout(timeout);
+  for (const { session } of sessions) await session.close();
+  httpServer.kill();
+  await exited;
 }

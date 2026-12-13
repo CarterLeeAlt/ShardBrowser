@@ -159,7 +159,7 @@ impl Browser {
         // ---- pre-launch: auto-resolve, screen strategy, UDP probe ----
         let mut geo: Option<GeoInfo> = None;
         if has_auto_fields(&profile.config) {
-            geo = resolve_auto_fields(&mut profile.config, parsed.as_ref()).await;
+            geo = resolve_auto_fields(&mut profile.config, parsed.as_ref()).await?;
         }
 
         let mode = opts
@@ -223,6 +223,9 @@ impl Browser {
                 }
                 .into(),
             );
+        }
+        if parsed.is_none() {
+            argv.push("--no-proxy-server".into());
         }
         match webrtc_mode {
             WebRtcMode::Block => {

@@ -41,8 +41,6 @@ axum = "0.7"
 jsonwebtoken = "9"
 # Cookie import/export from the profile's Chromium Cookies SQLite DB.
 # Windows values use AES-256-GCM with a DPAPI-protected OSCrypt key.
-# MCP bootstrap: download the server tarball from GitHub + extract.
-flate2 = "1"
 tar = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"

@@ -22,8 +22,8 @@ export interface GeoInfo {
   isp: string;
   /** IANA. */
   timezone: string;
-  latitude: number;
-  longitude: number;
+  latitude: number | null;
+  longitude: number | null;
   provider: string;
   /** Comma-separated ISO-639-1; only ipapi.co populates it. */
   languages?: string;
@@ -102,15 +102,17 @@ async function fetchJson(url: string, proxy: ParsedProxy | null, timeoutMs: numb
 export async function geoCheckVia(
   proxy: ParsedProxy | null,
   provider: GeoProvider | string = "ip-api.com",
+  timeoutMs = 8000,
 ): Promise<GeoInfo> {
   const url = URLS[provider] ?? URLS["ip-api.com"];
-  const body = await fetchJson(url, proxy, 8000) as Record<string, any>;
+  const body = await fetchJson(url, proxy, timeoutMs) as Record<string, any>;
 
   const s = (k: string): string => (typeof body[k] === "string" ? body[k] : "");
-  const f = (k: string): number => {
-    const v = body[k];
-    const n = typeof v === "number" ? v : Number(v);
-    return Number.isFinite(n) ? n : 0;
+  const coordinate = (key: string, bound: number): number | null => {
+    const value = body[key];
+    if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+    const number = Number(value);
+    return Number.isFinite(number) && Math.abs(number) <= bound ? number : null;
   };
 
   if (provider === "ip-api.com") {
@@ -118,7 +120,7 @@ export async function geoCheckVia(
     return {
       ip: s("query"), country: s("country"), countryCode: s("countryCode"),
       region: s("regionName"), city: s("city"), isp: s("isp"),
-      timezone: s("timezone"), latitude: f("lat"), longitude: f("lon"),
+      timezone: s("timezone"), latitude: coordinate("lat", 90), longitude: coordinate("lon", 180),
       provider,
     };
   }
@@ -126,7 +128,7 @@ export async function geoCheckVia(
     return {
       ip: s("ip"), country: s("country_name"), countryCode: s("country_code"),
       region: s("region"), city: s("city"), isp: s("org"),
-      timezone: s("timezone"), latitude: f("latitude"), longitude: f("longitude"),
+      timezone: s("timezone"), latitude: coordinate("latitude", 90), longitude: coordinate("longitude", 180),
       provider, languages: s("languages"),
     };
   }
@@ -138,13 +140,13 @@ export async function geoCheckVia(
       region: s("region"), city: s("city"),
       isp: (typeof conn.isp === "string" ? conn.isp : "") || "",
       timezone: (typeof tz.id === "string" ? tz.id : "") || "",
-      latitude: f("latitude"), longitude: f("longitude"),
+      latitude: coordinate("latitude", 90), longitude: coordinate("longitude", 180),
       provider,
     };
   }
   return {
     ip: s("query"), country: s("country"), countryCode: s("countryCode"),
     region: "", city: "", isp: "", timezone: "",
-    latitude: 0, longitude: 0, provider,
+    latitude: null, longitude: null, provider,
   };
 }

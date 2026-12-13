@@ -29,10 +29,12 @@ mod settings;
 mod startup_path;
 mod store;
 mod taskbar_icon;
+mod template_validation;
 mod trash;
 mod window_sizing;
 mod workspace_backup;
 
+use anyhow::Context;
 pub(crate) use fingerprint_identity::randomize_platform_version;
 use serde_json::Value;
 
@@ -61,12 +63,12 @@ pub fn notify_store_changed(kind: &str) {
     }
 }
 
-// ---- MCP server download ----
+// ---- MCP installation ----
 
 /// Download MCP server source into the portable app data directory.
 #[tauri::command]
-async fn mcp_download() -> Result<String, String> {
-    mcp_setup::download_mcp()
+async fn mcp_install() -> Result<String, String> {
+    mcp_setup::install_mcp()
         .await
         .map(|p| p.display().to_string())
         .map_err(|e| e.to_string())
@@ -185,7 +187,11 @@ pub(crate) fn infer_gpu_preset_id(config: &serde_json::Map<String, Value>) -> Op
 
     let entries = fingerprints::list_all().ok()?;
     let mut renderer_match: Option<String> = None;
+    let platform = config.get("navigator")?.get("platform")?.as_str()?;
     for e in &entries {
+        if !e.issues.is_empty() || e.platform != platform {
+            continue;
+        }
         let er = e
             .payload
             .get("webgl")
@@ -617,6 +623,16 @@ pub fn save_profile_core(
     if !is_new {
         profile::ensure_stopped(&stored.meta.id)?;
         let current = profile::load_raw(&stored.meta.id)?;
+        if template_validation::identity_fields(&current.config)
+            != template_validation::identity_fields(&stored.config)
+        {
+            template_validation::check_identity(&stored.config)?;
+        }
+        if current.meta.gpu_preset_id != stored.meta.gpu_preset_id {
+            if let Some(id) = stored.meta.gpu_preset_id.as_deref() {
+                fingerprints::check_profile_binding(id, &stored.config)?;
+            }
+        }
         let current_revision = profile::revision(&current)?;
         if expected_revision.as_ref().and_then(Value::as_str) != Some(&current_revision) {
             return Err(errors::conflict(
@@ -626,6 +642,10 @@ pub fn save_profile_core(
         }
     }
     if is_new {
+        template_validation::check_identity(&stored.config)?;
+        if let Some(id) = stored.meta.gpu_preset_id.as_deref() {
+            fingerprints::check_profile_binding(id, &stored.config)?;
+        }
         profile::save_new_unique(&mut stored)?;
     } else {
         profile::save_raw(&mut stored)?;
@@ -843,6 +863,7 @@ fn normalize_fingerprint_platform(platform: &str) -> String {
     match platform.trim().to_lowercase().as_str() {
         "windows" | "win" => "Windows".into(),
         "linux" => "Linux".into(),
+        "android" => "Android".into(),
         "mac" | "macos" | "osx" | "darwin" => "macOS".into(),
         other => other.to_string(),
     }
@@ -862,13 +883,12 @@ pub(crate) fn recommended_fingerprint_for(platform: Option<&str>) -> Result<Stri
 
     let matching = all
         .iter()
-        .filter(|entry| entry.platform.eq_ignore_ascii_case(&want))
+        .filter(|entry| entry.platform.eq_ignore_ascii_case(&want) && entry.issues.is_empty())
         .collect::<Vec<_>>();
-    let pool = if matching.is_empty() {
-        all.iter().collect::<Vec<_>>()
-    } else {
-        matching
-    };
+    let pool = matching;
+    if pool.is_empty() {
+        return Err(format!("No usable templates for {want}"));
+    }
     let usage = profile::gpu_preset_usage_counts().map_err(|error| error.to_string())?;
     let minimum = pool
         .iter()
@@ -1064,6 +1084,91 @@ fn enrich_picks_for_preset(preset_id: String) -> Result<PresetEnrichPicks, Strin
 }
 
 // ---- Fingerprint library ----
+
+#[derive(serde::Serialize)]
+struct ProfileIdentityRepair {
+    issues: Vec<String>,
+    changes: Vec<IdentityFieldChange>,
+}
+
+#[derive(serde::Serialize)]
+struct IdentityFieldChange {
+    field: String,
+    current: Option<Value>,
+    proposed: Option<Value>,
+}
+
+fn identity_repair(stored: &profile::StoredProfile) -> anyhow::Result<ProfileIdentityRepair> {
+    let issues = template_validation::identity_errors(&stored.config);
+    let mut changes = Vec::new();
+    if !issues.is_empty() {
+        if let Some(entry) = stored
+            .meta
+            .gpu_preset_id
+            .as_deref()
+            .and_then(|id| fingerprints::get(id).ok().flatten())
+        {
+            let mut proposed = stored.config.clone();
+            template_validation::repair_identity(&mut proposed, &entry.payload)?;
+            let before = Value::Object(stored.config.clone());
+            let after = Value::Object(proposed);
+            for field in [
+                "/navigator/platform",
+                "/navigator/platform_value",
+                "/navigator/user_agent",
+                "/navigator/platform_version",
+                "/client_hints",
+            ] {
+                let current = before.pointer(field).cloned();
+                let proposed = after.pointer(field).cloned();
+                if current != proposed {
+                    changes.push(IdentityFieldChange {
+                        field: field[1..].replace("/", "."),
+                        current,
+                        proposed,
+                    });
+                }
+            }
+        }
+    }
+    Ok(ProfileIdentityRepair { issues, changes })
+}
+
+#[tauri::command]
+fn profile_identity_preview(id: String) -> Result<Value, String> {
+    let stored = profile::load_raw(&id).map_err(|error| error.to_string())?;
+    let preview = identity_repair(&stored).map_err(|error| error.to_string())?;
+    Ok(
+        serde_json::json!({ "issues": preview.issues, "changes": preview.changes, "revision": profile::revision(&stored).map_err(|error| error.to_string())? }),
+    )
+}
+
+#[tauri::command]
+fn profile_repair_identity(id: String, expected_revision: String) -> Result<(), String> {
+    let repair = || -> anyhow::Result<()> {
+        let _guard = process::lock_profile_resources()?;
+        profile::ensure_stopped(&id)?;
+        let mut stored = profile::load_raw(&id)?;
+        anyhow::ensure!(
+            profile::revision(&stored)? == expected_revision,
+            "Profile changed while saving. Reload the editor and try again."
+        );
+        if template_validation::identity_errors(&stored.config).is_empty() {
+            return Ok(());
+        }
+        let template_id = stored
+            .meta
+            .gpu_preset_id
+            .as_deref()
+            .context("This profile has no matching template")?;
+        let entry = fingerprints::get(template_id)?.context("Unknown profile template")?;
+        template_validation::repair_identity(&mut stored.config, &entry.payload)?;
+        profile::save_raw(&mut stored)?;
+        notify_store_changed("profiles");
+        Ok(())
+    };
+    repair().map_err(|error| error.to_string())
+}
 
 #[tauri::command]
 fn fingerprint_list() -> Result<Vec<fingerprints::LibraryEntry>, String> {
@@ -1586,6 +1691,8 @@ pub fn run() {
             profile_create_from_template,
             enrich_picks_for_preset,
             fingerprint_list,
+            profile_identity_preview,
+            profile_repair_identity,
             fingerprint_import,
             fingerprint_delete,
             open_fingerprint_dir,
@@ -1622,7 +1729,7 @@ pub fn run() {
             workspace_backup_prepare_restore,
             workspace_backup_inspect,
             workspace_backup_restore,
-            mcp_download,
+            mcp_install,
             runtime::runtime_apply_updates,
             runtime::runtime_check_updates,
             runtime::runtime_update_check_status,

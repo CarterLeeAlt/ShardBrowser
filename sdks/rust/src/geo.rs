@@ -19,8 +19,8 @@ pub struct GeoInfo {
     pub isp: String,
     /// IANA timezone.
     pub timezone: String,
-    pub latitude: f64,
-    pub longitude: f64,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
     pub provider: String,
 }
 
@@ -66,7 +66,14 @@ pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Resul
         builder = builder.no_proxy();
     }
 
-    let body: Value = builder.build()?.get(url).send().await?.json().await?;
+    let body: Value = builder
+        .build()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
     let s = |k: &str| {
         body.get(k)
@@ -74,7 +81,13 @@ pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Resul
             .unwrap_or("")
             .to_string()
     };
-    let f = |k: &str| body.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let coordinate = |key: &str, bound: f64| {
+        let value = body.get(key)?;
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse::<f64>().ok())
+            .filter(|number| number.abs() <= bound)
+    };
 
     Ok(match provider {
         "ip-api.com" => {
@@ -89,8 +102,8 @@ pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Resul
                 city: s("city"),
                 isp: s("isp"),
                 timezone: s("timezone"),
-                latitude: f("lat"),
-                longitude: f("lon"),
+                latitude: coordinate("lat", 90.0),
+                longitude: coordinate("lon", 180.0),
                 provider: provider.into(),
             }
         }
@@ -102,8 +115,8 @@ pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Resul
             city: s("city"),
             isp: s("org"),
             timezone: s("timezone"),
-            latitude: f("latitude"),
-            longitude: f("longitude"),
+            latitude: coordinate("latitude", 90.0),
+            longitude: coordinate("longitude", 180.0),
             provider: provider.into(),
         },
         "ipwho.is" => GeoInfo {
@@ -124,8 +137,8 @@ pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Resul
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            latitude: f("latitude"),
-            longitude: f("longitude"),
+            latitude: coordinate("latitude", 90.0),
+            longitude: coordinate("longitude", 180.0),
             provider: provider.into(),
         },
         _ => GeoInfo {

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import quote
 
+import math
+
 import httpx
 
 from .proxy import ParsedProxy
@@ -22,8 +24,8 @@ class GeoInfo:
     city: str
     isp: str
     timezone: str       # IANA, "" if provider didn't return one
-    latitude: float
-    longitude: float
+    latitude: Optional[float]
+    longitude: Optional[float]
     provider: str
     languages: str = "" # comma-separated ISO-639-1, only ipapi.co populates it
 
@@ -45,7 +47,7 @@ def _proxy_url(p: ParsedProxy) -> str:
     return f"{scheme}://{p.host}:{p.port}"
 
 
-def geo_check_via(proxy: Optional[ParsedProxy], provider: str = "ip-api.com") -> GeoInfo:
+def geo_check_via(proxy: Optional[ParsedProxy], provider: str = "ip-api.com", timeout: float = 8.0) -> GeoInfo:
     """Probe the geo `proxy` exits at, or direct geo when `proxy` is None.
 
     Raises `httpx.HTTPError` on network failure and `RuntimeError` for
@@ -54,11 +56,9 @@ def geo_check_via(proxy: Optional[ParsedProxy], provider: str = "ip-api.com") ->
     url = _URLS.get(provider, _URLS["ip-api.com"])
     # httpx 0.28 dropped the `proxies={...}` mapping in favour of the
     # singular `proxy=...`. Both .Client and the new APIs accept it.
-    kwargs: dict = {"timeout": 8.0}
+    kwargs: dict = {"timeout": timeout, "trust_env": False}
     if proxy is not None:
         kwargs["proxy"] = _proxy_url(proxy)
-    else:
-        kwargs["trust_env"] = False   # bypass system proxy on direct check
 
     with httpx.Client(**kwargs) as c:
         r = c.get(url)
@@ -69,12 +69,15 @@ def geo_check_via(proxy: Optional[ParsedProxy], provider: str = "ip-api.com") ->
         v = body.get(key)
         return v if isinstance(v, str) else ""
 
-    def f(key: str) -> float:
-        v = body.get(key)
+    def coordinate(key: str, bound: float) -> Optional[float]:
+        value = body.get(key)
+        if isinstance(value, bool):
+            return None
         try:
-            return float(v) if v is not None else 0.0
+            number = float(value)
         except (TypeError, ValueError):
-            return 0.0
+            return None
+        return number if math.isfinite(number) and abs(number) <= bound else None
 
     if provider == "ip-api.com":
         if s("status") == "fail":
@@ -87,8 +90,8 @@ def geo_check_via(proxy: Optional[ParsedProxy], provider: str = "ip-api.com") ->
             city=s("city"),
             isp=s("isp"),
             timezone=s("timezone"),
-            latitude=f("lat"),
-            longitude=f("lon"),
+            latitude=coordinate("lat", 90),
+            longitude=coordinate("lon", 180),
             provider=provider,
         )
     if provider == "ipapi.co":
@@ -100,8 +103,8 @@ def geo_check_via(proxy: Optional[ParsedProxy], provider: str = "ip-api.com") ->
             city=s("city"),
             isp=s("org"),
             timezone=s("timezone"),
-            latitude=f("latitude"),
-            longitude=f("longitude"),
+            latitude=coordinate("latitude", 90),
+            longitude=coordinate("longitude", 180),
             provider=provider,
             languages=s("languages"),
         )
@@ -116,13 +119,13 @@ def geo_check_via(proxy: Optional[ParsedProxy], provider: str = "ip-api.com") ->
             city=s("city"),
             isp=(conn.get("isp") if isinstance(conn, dict) else "") or "",
             timezone=(tz.get("id") if isinstance(tz, dict) else "") or "",
-            latitude=f("latitude"),
-            longitude=f("longitude"),
+            latitude=coordinate("latitude", 90),
+            longitude=coordinate("longitude", 180),
             provider=provider,
         )
     # Unknown provider — best-effort decode.
     return GeoInfo(
         ip=s("query"), country=s("country"), country_code=s("countryCode"),
         region="", city="", isp="", timezone="",
-        latitude=0.0, longitude=0.0, provider=provider,
+        latitude=None, longitude=None, provider=provider,
     )

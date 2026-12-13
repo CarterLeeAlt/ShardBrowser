@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -126,13 +127,14 @@ class Browser:
 
         parsed: Optional[ParsedProxy] = parse_proxy(proxy) if proxy else None
 
+        config = deepcopy(profile.config)
         # ---- pre-launch: auto-resolve, screen strategy, UDP probe ------
         geo: Optional[GeoInfo] = None
-        if has_auto_fields(profile.config):
-            geo = resolve_auto_fields(profile.config, parsed)
+        if has_auto_fields(config):
+            geo = resolve_auto_fields(config, parsed)
 
         mode = screen_mode or default_mode_for(profile.platform)
-        apply_screen_strategy(profile.config, mode)
+        apply_screen_strategy(config, mode)
 
         proxy_udp_ms: Optional[float] = None
         if parsed and parsed.is_socks5:
@@ -150,14 +152,14 @@ class Browser:
         # Keep the spoofed Chrome version coherent with the installed engine,
         # regardless of where the profile config came from (library / file / dict).
         apply_engine_version(
-            profile.config,
+            config,
             self.runtime.chromium_version,
             self.runtime.grease_brand,
             self.runtime.grease_version,
         )
-        apply_noise_seeds(profile.config, profile.id)
+        apply_noise_seeds(config, profile.id)
         fp_file = udd / "fingerprint.json"
-        atomic_write(fp_file, json.dumps(profile.config))
+        atomic_write(fp_file, json.dumps(config))
 
         argv: list[str] = [
             str(self.runtime.binary_path),
@@ -176,6 +178,8 @@ class Browser:
         if parsed is not None:
             argv.append(f"--proxy-server={parsed.to_arg()}")
             argv.append("--enable-quic" if quic_enabled else "--disable-quic")
+        else:
+            argv.append("--no-proxy-server")
         if webrtc_mode == "block":
             argv += ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                      "--shardx-webrtc-policy=block"]

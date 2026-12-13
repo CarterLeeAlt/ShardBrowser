@@ -9,9 +9,8 @@
   [`patchright`](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-nodejs)
   （打过反检测补丁的 Playwright）驱动，使自动化不被检测到。
 
-需要 **Node ≥ 18**。应用本身**不会**运行该服务器——它只是把源码下载到
-自己的便携数据目录下的 `mcp/`（**Settings → MCP server → Download MCP
-server**）。随后由你安装依赖并将其注册到你的 MCP 客户端。
+需要 **Node ≥ 18**。应用本身**不会**运行该服务器——它将随包源码和依赖锁文件安装到
+自己的便携数据目录下的 `mcp/`（**首选项 → MCP 服务 → 安装 MCP 服务**）。随后由你安装依赖并将其注册到你的 MCP 客户端。
 
 ### 1. 安装依赖
 

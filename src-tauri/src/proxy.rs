@@ -1774,8 +1774,8 @@ pub struct GeoInfo {
     pub city: String,
     pub isp: String,
     pub timezone: String,
-    pub latitude: f64,
-    pub longitude: f64,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
     pub provider: String,
 }
 
@@ -1821,10 +1821,17 @@ fn geo_provider_order(preferred: &str) -> Vec<&'static str> {
 
 // Keep country and timezone usable before preferring city-level detail. Region
 // is optional: city-states and some providers legitimately omit it.
-fn geo_detail_level(country_code: &str, timezone: &str, city: &str) -> (bool, bool, bool) {
+fn geo_detail_level(
+    country_code: &str,
+    timezone: &str,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    city: &str,
+) -> (bool, bool, bool, bool) {
     (
         !country_code.trim().is_empty(),
         !timezone.trim().is_empty(),
+        latitude.is_some() && longitude.is_some(),
         !city.trim().is_empty(),
     )
 }
@@ -1843,13 +1850,26 @@ fn consider_geo_result(best: &mut Option<GeoInfo>, info: GeoInfo) -> Result<bool
             );
         }
     }
-    let detail = geo_detail_level(&info.country_code, &info.timezone, &info.city);
+    let detail = geo_detail_level(
+        &info.country_code,
+        &info.timezone,
+        info.latitude,
+        info.longitude,
+        &info.city,
+    );
     if best.as_ref().is_none_or(|current| {
-        detail > geo_detail_level(&current.country_code, &current.timezone, &current.city)
+        detail
+            > geo_detail_level(
+                &current.country_code,
+                &current.timezone,
+                current.latitude,
+                current.longitude,
+                &current.city,
+            )
     }) {
         *best = Some(info);
     }
-    Ok(detail == (true, true, true))
+    Ok(detail == (true, true, true, true))
 }
 
 /// Probe through the selected route within five seconds. Try the preferred
@@ -2106,12 +2126,10 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
         v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
     };
     let f = |v: &serde_json::Value, k: &str| {
-        v.get(k)
-            .and_then(|x| {
-                x.as_f64()
-                    .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
-            })
-            .unwrap_or(0.0)
+        v.get(k).and_then(|x| {
+            x.as_f64()
+                .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
+        })
     };
     let path_s = |v: &serde_json::Value, path: &[&str]| {
         let mut current = v;
@@ -2126,15 +2144,11 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
     let path_f = |v: &serde_json::Value, path: &[&str]| {
         let mut current = v;
         for key in path {
-            let Some(next) = current.get(*key) else {
-                return 0.0;
-            };
-            current = next;
+            current = current.get(*key)?;
         }
         current
             .as_f64()
             .or_else(|| current.as_str().and_then(|s| s.parse::<f64>().ok()))
-            .unwrap_or(0.0)
     };
 
     let info = match provider.as_str() {
@@ -2150,8 +2164,8 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 city: s(&body, "city"),
                 isp: path_s(&body, &["connection", "isp"]),
                 timezone: path_s(&body, &["timezone", "id"]),
-                latitude: f(&body, "latitude"),
-                longitude: f(&body, "longitude"),
+                latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
+                longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
                 provider,
             }
         }
@@ -2163,8 +2177,8 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
             city: s(&body, "city"),
             isp: s(&body, "organization"),
             timezone: s(&body, "timezone"),
-            latitude: f(&body, "latitude"),
-            longitude: f(&body, "longitude"),
+            latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
+            longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
             provider,
         },
         "country.is" => {
@@ -2177,8 +2191,10 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 city: s(&body, "city"),
                 isp: path_s(&body, &["asn", "organization"]),
                 timezone: path_s(&body, &["location", "time_zone"]),
-                latitude: path_f(&body, &["location", "latitude"]),
-                longitude: path_f(&body, &["location", "longitude"]),
+                latitude: path_f(&body, &["location", "latitude"])
+                    .filter(|value| (-90.0..=90.0).contains(value)),
+                longitude: path_f(&body, &["location", "longitude"])
+                    .filter(|value| (-180.0..=180.0).contains(value)),
                 provider,
             }
         }
@@ -2220,8 +2236,8 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 city,
                 isp: String::new(),
                 timezone,
-                latitude: f(&body, "latitude"),
-                longitude: f(&body, "longitude"),
+                latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
+                longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
                 provider,
             }
         }
@@ -2244,8 +2260,8 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 city: s(&body, "cityName"),
                 isp: s(&body, "asnOrganization"),
                 timezone,
-                latitude: f(&body, "latitude"),
-                longitude: f(&body, "longitude"),
+                latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
+                longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
                 provider,
             }
         }
@@ -2271,8 +2287,10 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 city: path_s(&body, &["location", "city"]),
                 isp,
                 timezone: path_s(&body, &["location", "timezone"]),
-                latitude: path_f(&body, &["location", "latitude"]),
-                longitude: path_f(&body, &["location", "longitude"]),
+                latitude: path_f(&body, &["location", "latitude"])
+                    .filter(|value| (-90.0..=90.0).contains(value)),
+                longitude: path_f(&body, &["location", "longitude"])
+                    .filter(|value| (-180.0..=180.0).contains(value)),
                 provider,
             }
         }
@@ -2354,8 +2372,8 @@ pub struct TestSnapshot {
     pub city: String,
     pub isp: String,
     pub timezone: String,
-    pub latitude: f64,
-    pub longitude: f64,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
     pub tcp_ms: Option<u128>,
     #[serde(default)]
     pub tcp_error: Option<String>,
@@ -2366,6 +2384,8 @@ pub struct TestSnapshot {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct HistoryStore {
+    #[serde(default)]
+    coordinates_are_optional: bool,
     #[serde(default)]
     tests_by_proxy: HashMap<String, ProxyTestHistory>,
 }
@@ -2394,7 +2414,18 @@ fn load_history_unlocked() -> Result<HistoryStore> {
     if !path.exists() {
         return Ok(HistoryStore::default());
     }
-    store::load_json_with_backup(&path)
+    let mut history: HistoryStore = store::load_json_with_backup(&path)?;
+    if !history.coordinates_are_optional {
+        for entry in history
+            .tests_by_proxy
+            .values_mut()
+            .flat_map(|history| &mut history.snapshots)
+        {
+            entry.latitude = entry.latitude.filter(|value| *value != 0.0);
+            entry.longitude = entry.longitude.filter(|value| *value != 0.0);
+        }
+    }
+    Ok(history)
 }
 
 fn save_history(s: &HistoryStore) -> Result<()> {
@@ -2404,6 +2435,7 @@ fn save_history(s: &HistoryStore) -> Result<()> {
 
 fn record_test(entry: &ProxyEntry, snap: TestSnapshot) -> Result<TestSnapshot> {
     let mut store = load_history_unlocked()?;
+    store.coordinates_are_optional = true;
     let history = store
         .tests_by_proxy
         .entry(entry.id.clone())
@@ -2423,9 +2455,19 @@ fn record_test(entry: &ProxyEntry, snap: TestSnapshot) -> Result<TestSnapshot> {
 fn update_test_history(entries: &mut Vec<TestSnapshot>, mut snap: TestSnapshot) -> TestSnapshot {
     if let Some(last) = entries.last_mut() {
         if !snap.ip.is_empty() && last.ip == snap.ip {
-            if geo_detail_level(&snap.country_code, &snap.timezone, &snap.city)
-                >= geo_detail_level(&last.country_code, &last.timezone, &last.city)
-            {
+            if geo_detail_level(
+                &snap.country_code,
+                &snap.timezone,
+                snap.latitude,
+                snap.longitude,
+                &snap.city,
+            ) >= geo_detail_level(
+                &last.country_code,
+                &last.timezone,
+                last.latitude,
+                last.longitude,
+                &last.city,
+            ) {
                 snap.first_seen = last.first_seen.clone();
                 *last = snap;
             } else {
@@ -2481,29 +2523,24 @@ fn join_catalog(proxies: Vec<ProxyEntry>, history: HistoryStore) -> Vec<ProxyCat
         .collect()
 }
 
-pub fn launch_geo_fallback(entry: &ProxyEntry, require_timezone: bool) -> Option<TestSnapshot> {
+pub fn launch_geo_fallback(entry: &ProxyEntry, current_ip: &str) -> Option<TestSnapshot> {
     let _guard = PROXY_HISTORY_LOCK.read().ok()?;
     let history = load_history_unlocked().ok()?;
-    let snapshots = history.snapshots(entry);
-    if require_timezone {
-        latest_successful_in(snapshots)
-    } else {
-        snapshots
-            .iter()
-            .rev()
-            .find(|snapshot| {
-                !snapshot.ip.is_empty()
-                    && (!snapshot.country_code.is_empty() || !snapshot.timezone.is_empty())
-            })
-            .cloned()
-    }
+    latest_location_for_exit(history.snapshots(entry), current_ip)
 }
 
-fn latest_successful_in(entries: &[TestSnapshot]) -> Option<TestSnapshot> {
+fn latest_location_for_exit(entries: &[TestSnapshot], current_ip: &str) -> Option<TestSnapshot> {
+    let ip: std::net::IpAddr = current_ip.parse().ok()?;
     entries
         .iter()
         .rev()
-        .find(|snap| !snap.ip.trim().is_empty() && !snap.timezone.trim().is_empty())
+        .find(|snapshot| {
+            snapshot.ip.parse::<std::net::IpAddr>().ok() == Some(ip)
+                && !snapshot.country_code.is_empty()
+                && !snapshot.timezone.is_empty()
+                && snapshot.latitude.is_some()
+                && snapshot.longitude.is_some()
+        })
         .cloned()
 }
 
@@ -2602,8 +2639,8 @@ async fn collect_test_snapshot(entry: &ProxyEntry) -> Result<TestSnapshot> {
             String::new(),
             String::new(),
             String::new(),
-            0.0,
-            0.0,
+            None,
+            None,
             String::new(),
         ),
     };
@@ -2726,59 +2763,12 @@ pub async fn full_test_batch_background(requests: Vec<PreparedProxyTest>) {
     }))
     .await;
 }
-pub fn country_to_timezone(cc: &str) -> &'static str {
-    match cc.to_ascii_uppercase().as_str() {
-        "US" => "America/New_York",
-        "CA" => "America/Toronto",
-        "GB" | "UK" => "Europe/London",
-        "DE" => "Europe/Berlin",
-        "FR" => "Europe/Paris",
-        "ES" => "Europe/Madrid",
-        "IT" => "Europe/Rome",
-        "NL" => "Europe/Amsterdam",
-        "PL" => "Europe/Warsaw",
-        "PT" => "Europe/Lisbon",
-        "RO" => "Europe/Bucharest",
-        "RU" => "Europe/Moscow",
-        "UA" => "Europe/Kyiv",
-        "TR" => "Europe/Istanbul",
-        "GR" => "Europe/Athens",
-        "CZ" => "Europe/Prague",
-        "HU" => "Europe/Budapest",
-        "SE" => "Europe/Stockholm",
-        "FI" => "Europe/Helsinki",
-        "NO" => "Europe/Oslo",
-        "DK" => "Europe/Copenhagen",
-        "CH" => "Europe/Zurich",
-        "AT" => "Europe/Vienna",
-        "BR" => "America/Sao_Paulo",
-        "AR" => "America/Argentina/Buenos_Aires",
-        "MX" => "America/Mexico_City",
-        "AU" => "Australia/Sydney",
-        "NZ" => "Pacific/Auckland",
-        "IN" => "Asia/Kolkata",
-        "ID" => "Asia/Jakarta",
-        "MY" => "Asia/Kuala_Lumpur",
-        "SG" => "Asia/Singapore",
-        "TH" => "Asia/Bangkok",
-        "VN" => "Asia/Ho_Chi_Minh",
-        "CN" => "Asia/Shanghai",
-        "HK" => "Asia/Hong_Kong",
-        "TW" => "Asia/Taipei",
-        "JP" => "Asia/Tokyo",
-        "KR" => "Asia/Seoul",
-        "IL" => "Asia/Jerusalem",
-        "SA" => "Asia/Riyadh",
-        "AE" => "Asia/Dubai",
-        _ => "UTC",
-    }
-}
-
 #[cfg(test)]
 mod snapshot_tests {
     use super::{
-        consider_geo_result, join_catalog, latest_successful_in, lookup_geo, update_test_history,
-        GeoInfo, HistoryStore, ProxyEntry, ProxyKind, ProxyTestHistory, TestSnapshot, Uuid,
+        consider_geo_result, join_catalog, latest_location_for_exit, lookup_geo,
+        update_test_history, GeoInfo, HistoryStore, ProxyEntry, ProxyKind, ProxyTestHistory,
+        TestSnapshot, Uuid,
     };
 
     fn snap(ip: &str, timezone: &str) -> TestSnapshot {
@@ -2792,8 +2782,8 @@ mod snapshot_tests {
             city: String::new(),
             isp: String::new(),
             timezone: timezone.into(),
-            latitude: 0.0,
-            longitude: 0.0,
+            latitude: None,
+            longitude: None,
             tcp_ms: None,
             tcp_error: None,
             udp_ms: None,
@@ -2820,6 +2810,7 @@ mod snapshot_tests {
         };
         let success = snap("203.0.113.7", "America/Los_Angeles");
         let history = HistoryStore {
+            coordinates_are_optional: true,
             tests_by_proxy: [
                 ("other", vec![success.clone()]),
                 ("failed", vec![success.clone(), snap("", "")]),
@@ -2927,8 +2918,8 @@ mod snapshot_tests {
                     city: "Los Angeles".into(),
                     isp: String::new(),
                     timezone: "America/Los_Angeles".into(),
-                    latitude: 0.0,
-                    longitude: 0.0,
+                    latitude: None,
+                    longitude: None,
                     provider: provider.into(),
                 })
             },
@@ -2939,32 +2930,20 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn latest_successful_skips_failed_probes() {
-        let entries = vec![
-            snap("203.0.113.7", "America/Los_Angeles"),
-            snap("", ""), // failed probe: no IP, no timezone
-        ];
-        let found = latest_successful_in(&entries).unwrap();
-        assert_eq!(found.ip, "203.0.113.7");
-    }
-
-    #[test]
-    fn latest_successful_prefers_newest_successful_entry() {
-        let entries = vec![
-            snap("203.0.113.7", "America/Los_Angeles"),
-            snap("", ""),
-            snap("203.0.113.9", "Pacific/Honolulu"),
-        ];
-        let found = latest_successful_in(&entries).unwrap();
-        assert_eq!(found.ip, "203.0.113.9");
-        assert_eq!(found.timezone, "Pacific/Honolulu");
-    }
-
-    #[test]
-    fn latest_successful_returns_none_without_usable_entries() {
-        let entries = vec![snap("", ""), snap("", "")];
-        assert!(latest_successful_in(&entries).is_none());
-        assert!(latest_successful_in(&[]).is_none());
+    fn cached_location_requires_the_current_exit_and_accepts_zero_coordinates() {
+        let mut matching = snap("203.0.113.7", "America/Los_Angeles");
+        matching.country_code = "US".into();
+        matching.latitude = Some(0.0);
+        matching.longitude = Some(0.0);
+        let mut other_exit = matching.clone();
+        other_exit.ip = "203.0.113.9".into();
+        let mut incomplete = matching.clone();
+        incomplete.latitude = None;
+        let entries = [matching, other_exit, incomplete];
+        let result = latest_location_for_exit(&entries, "203.0.113.7").unwrap();
+        assert_eq!(result.latitude.zip(result.longitude), Some((0.0, 0.0)));
+        assert!(latest_location_for_exit(&entries, "203.0.113.8").is_none());
+        assert!(latest_location_for_exit(&entries, "").is_none());
     }
 
     #[test]
@@ -2977,16 +2956,16 @@ mod snapshot_tests {
             city: String::new(),
             isp: "HostPapa".into(),
             timezone: "America/Chicago".into(),
-            latitude: 37.751,
-            longitude: -97.822,
+            latitude: Some(37.751),
+            longitude: Some(-97.822),
             provider: "geojs.io".into(),
         };
         let complete = GeoInfo {
             region: "California".into(),
             city: "Los Angeles".into(),
             timezone: "America/Los_Angeles".into(),
-            latitude: 34.0522293,
-            longitude: -118.2436823,
+            latitude: Some(34.0522293),
+            longitude: Some(-118.2436823),
             provider: "ipwho.is".into(),
             ..partial.clone()
         };
@@ -3034,8 +3013,8 @@ mod snapshot_tests {
         assert_eq!(refreshed.region, "California");
         assert_eq!(refreshed.timezone, "America/Los_Angeles");
         assert_eq!(refreshed.provider, "ipwho.is");
-        assert_eq!(refreshed.latitude, 34.0522293);
-        assert_eq!(refreshed.longitude, -118.2436823);
+        assert_eq!(refreshed.latitude, Some(34.0522293));
+        assert_eq!(refreshed.longitude, Some(-118.2436823));
 
         old.last_seen = "@300".into();
         old.tcp_ms = Some(150);
