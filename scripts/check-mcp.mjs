@@ -5,13 +5,17 @@ import { Client } from "../mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/c
 import { StdioClientTransport } from "../mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js";
 
 const requests = [];
+const proxies = [{ id: "proxy", latest_test: { ip: "203.0.113.7", tcp_ms: 86, last_seen: "@1700000000" } }];
 const api = createServer(async (request, response) => {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
   const body = Buffer.concat(chunks).toString();
   requests.push({ method: request.method, url: request.url, body: body ? JSON.parse(body) : null });
   response.setHeader("Content-Type", "application/json");
-  response.end(JSON.stringify(request.url === "/running" ? [{ profile_id: "running", cdp: null, cdp_error: null }] : { ok: true }));
+  const payload = request.url === "/running"
+    ? [{ profile_id: "running", cdp: null, cdp_error: null }]
+    : request.url === "/proxies" && request.method === "GET" ? proxies : { ok: true };
+  response.end(JSON.stringify(payload));
 });
 await new Promise(resolve => api.listen(0, "127.0.0.1", resolve));
 const client = new Client({ name: "contract-regression", version: "1.0.0" });
@@ -40,6 +44,9 @@ try {
     assert.equal(requests.at(-1).url, url);
     assert.equal(requests.at(-1).body.name, name);
   }
+  const listedProxies = await client.callTool({ name: "list_proxies", arguments: {} });
+  assert.ok(!listedProxies.isError, JSON.stringify(listedProxies));
+  assert.deepEqual(JSON.parse(listedProxies.content[0].text), proxies);
   assert.match(tools.find(tool => tool.name === "delete_profile").description, /7-day recycle bin/);
   for (const [name, args, method, url] of [
     ["list_extensions", {}, "GET", "/extensions"],

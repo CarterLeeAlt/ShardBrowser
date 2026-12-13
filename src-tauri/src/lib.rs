@@ -1126,58 +1126,32 @@ async fn process_kill(profile_id: String) -> Result<bool, String> {
 
 // ---- Proxies ----
 
-const AUTOMATIC_PROXY_TEST_ATTEMPTS: usize = 1;
 const PROXY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
 const RUNTIME_UPDATE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-async fn test_proxies_in_background(requests: Vec<proxy::PreparedProxyTest>, max_attempts: usize) {
-    if requests.is_empty() {
-        return;
-    }
-
-    let total = requests.len();
-    let results = proxy::full_test_batch_background(requests, max_attempts).await;
-    let incomplete = results
-        .iter()
-        .filter(|result| {
-            result.snapshot.is_none()
-                && result.error.as_deref() != Some(proxy::TEST_CANCELLED_ERROR)
-        })
-        .count();
-    let failed = results
-        .iter()
-        .filter(|result| {
-            result
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.tcp_ms.is_none() || snapshot.ip.is_empty())
-        })
-        .count();
-    if failed > 0 || incomplete > 0 {
-        eprintln!(
-            "[launcher] automatic proxy test finished: {total} total, {failed} failed, {incomplete} incomplete"
-        );
+fn spawn_automatic_proxy_tests(requests: Vec<proxy::PreparedProxyTest>) {
+    if !requests.is_empty() {
+        tauri::async_runtime::spawn(proxy::full_test_batch_background(requests));
     }
 }
 
-fn spawn_automatic_proxy_tests(requests: Vec<proxy::PreparedProxyTest>) {
-    if requests.is_empty() {
+fn test_restored_proxies(ids: &std::collections::HashSet<String>) {
+    if ids.is_empty() {
         return;
     }
-    tauri::async_runtime::spawn(async move {
-        test_proxies_in_background(requests, AUTOMATIC_PROXY_TEST_ATTEMPTS).await;
-    });
+    match proxy::prepare_saved_proxy_tests(Some(ids)) {
+        Ok(requests) => spawn_automatic_proxy_tests(requests),
+        Err(error) => eprintln!("[launcher] restored proxy test scheduling failed: {error}"),
+    }
 }
 
 fn start_proxy_refresh_loop() {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(PROXY_REFRESH_INTERVAL).await;
-            match proxy::prepare_all_proxy_tests() {
-                Ok(requests) => test_proxies_in_background(requests, 1).await,
-                Err(error) => {
-                    eprintln!("[launcher] automatic proxy list refresh failed: {error}")
-                }
+            match proxy::prepare_saved_proxy_tests(None) {
+                Ok(requests) => proxy::full_test_batch_background(requests).await,
+                Err(error) => eprintln!("[launcher] automatic proxy list refresh failed: {error}"),
             }
         }
     });
@@ -1226,6 +1200,7 @@ fn proxy_save(entry: proxy::ProxySaveRequest) -> Result<proxy::ProxyMetadata, St
     if let Some(test) = test {
         spawn_automatic_proxy_tests(vec![test]);
     }
+    notify_store_changed("proxies");
     Ok(proxy::metadata(&saved))
 }
 
@@ -1235,9 +1210,23 @@ fn proxy_delete(id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn proxy_full_test(entry: proxy::ProxyEntry) -> Result<proxy::TestSnapshot, String> {
-    let entry = proxy::resolve_for_use(entry).map_err(|e| e.to_string())?;
-    proxy::full_test(&entry).await.map_err(|e| e.to_string())
+async fn proxy_full_test(id: String) -> Result<proxy::TestSnapshot, String> {
+    proxy::full_test(&id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn proxy_preview_test(
+    session: uuid::Uuid,
+    id: String,
+) -> Result<proxy::TestSnapshot, String> {
+    proxy::test_bulk_preview(session, &id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn proxy_preview_close(session: uuid::Uuid) {
+    proxy::close_bulk_preview(session);
 }
 
 #[tauri::command]
@@ -1261,20 +1250,21 @@ fn proxy_bulk_import(text: String, kind: String) -> Result<usize, String> {
 
 /// Parse bulk-import text without saving (preview list with per-row test).
 #[tauri::command]
-fn proxy_bulk_parse(text: String, kind: String) -> Result<proxy::BulkParsePreview, String> {
+fn proxy_bulk_parse(text: String, kind: String) -> Result<proxy::BulkPreviewSession, String> {
     let default_kind = match kind.as_str() {
         "http" => proxy::ProxyKind::Http,
         "https" => proxy::ProxyKind::Https,
         _ => proxy::ProxyKind::Socks5,
     };
-    proxy::preview_bulk(&text, default_kind).map_err(|e| e.to_string())
+    proxy::open_bulk_preview(&text, default_kind).map_err(|e| e.to_string())
 }
 
 /// Persist pre-tested proxies (bulk dialog).
 #[tauri::command]
-fn proxy_bulk_save(entries: Vec<proxy::ProxyEntry>) -> Result<usize, String> {
-    let (added, tests) = proxy::bulk_save_with_entries(entries).map_err(|e| e.to_string())?;
+fn proxy_bulk_save(entries: Vec<proxy::ProxyEntry>, session: uuid::Uuid) -> Result<usize, String> {
+    let (added, mut tests) = proxy::bulk_save_with_entries(entries).map_err(|e| e.to_string())?;
     let count = added.len();
+    proxy::attach_preview_results(session, &mut tests);
     spawn_automatic_proxy_tests(tests);
     Ok(count)
 }
@@ -1333,9 +1323,11 @@ async fn profile_backup_export(
 async fn profile_backup_import(
     paths: Vec<String>,
 ) -> Result<profile_backup::ProfileBackupSummary, String> {
-    tokio::task::spawn_blocking(move || profile_backup::import(paths))
+    let summary = tokio::task::spawn_blocking(move || profile_backup::import(paths))
         .await
-        .map_err(|error| format!("backup worker failed: {error}"))?
+        .map_err(|error| format!("backup worker failed: {error}"))??;
+    test_restored_proxies(&summary.restored_proxy_ids);
+    Ok(summary)
 }
 
 // ---- Settings ----
@@ -1367,10 +1359,13 @@ async fn workspace_backup_restore(
     id: uuid::Uuid,
     confirmation: String,
 ) -> Result<workspace_backup::Summary, String> {
-    tokio::task::spawn_blocking(move || workspace_backup::restore(path, id, &confirmation))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))
+    let (summary, restored_proxy_ids) =
+        tokio::task::spawn_blocking(move || workspace_backup::restore(path, id, &confirmation))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("{error:#}"))?;
+    test_restored_proxies(&restored_proxy_ids);
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -1544,6 +1539,8 @@ pub fn run() {
             proxy_save,
             proxy_delete,
             proxy_full_test,
+            proxy_preview_test,
+            proxy_preview_close,
             proxy_history,
             proxy_bulk_import,
             proxy_bulk_parse,

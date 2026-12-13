@@ -548,6 +548,24 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   margin-inline-start: auto;
 }
 
+.proxy-test-all { position: relative; }
+.proxy-test-all-tooltip {
+  position: absolute;
+  z-index: 10;
+  inset-inline-end: 0;
+  top: calc(100% + 4px);
+  width: max-content;
+  padding: 4px 8px;
+  border: 1px solid var(--bd-1);
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+  color: var(--tx-1);
+  visibility: hidden;
+  pointer-events: none;
+}
+.proxy-test-all:hover .proxy-test-all-tooltip,
+.proxy-test-all:focus-within .proxy-test-all-tooltip { visibility: visible; }
+
 /* ===== buttons ===== */
 
 .btn-primary, .btn-ghost, .btn-sm {
@@ -1483,6 +1501,12 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   /* Match the country-code chip: its 2px vertical padding has no border,
      while these pills use 1px padding plus a 1px border on each side. */
   padding-block: 1px;
+}
+.proxy-test .proxy-exit-failure {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 5px;
 }
 .proxy-test .test-ip {
   display: inline-flex;

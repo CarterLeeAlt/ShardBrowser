@@ -1,12 +1,16 @@
 use crate::{protected_data, settings, store};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{watch, SemaphorePermit};
+use uuid::Uuid;
 
 const PROXY_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PREFERRED_GEO_HEAD_START: std::time::Duration = std::time::Duration::from_secs(2);
 const PROXY_TEST_TIMEOUT_ERROR: &str = "proxy test timed out after 5 seconds";
 const PROXY_CREDENTIALS_PURPOSE: &[u8] = b"ShardX Launcher/proxy-credentials/v1";
 pub const CREDENTIALS_REENTRY_ERROR: &str =
@@ -17,16 +21,8 @@ const BACKGROUND_TEST_CONCURRENCY: usize = 3;
 static TEST_CONCURRENCY: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
 static BACKGROUND_TEST_LIMIT: std::sync::OnceLock<tokio::sync::Semaphore> =
     std::sync::OnceLock::new();
-static PROXY_TEST_REVISIONS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
-> = std::sync::OnceLock::new();
-static PROXY_TEST_LOCKS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-> = std::sync::OnceLock::new();
-static MANUAL_TEST_COUNTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, usize>>> =
-    std::sync::OnceLock::new();
-static MANUAL_TEST_EPOCH: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> =
-    std::sync::OnceLock::new();
+static PROXY_TEST_JOBS: OnceLock<Mutex<HashMap<(String, Uuid), Arc<ProxyTestJob>>>> =
+    OnceLock::new();
 static PROXY_STORE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 static PROXY_HISTORY_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
@@ -48,6 +44,8 @@ pub enum ProxyKind {
 pub struct ProxyEntry {
     #[serde(default)]
     pub id: String,
+    #[serde(skip)]
+    pub(crate) connection_version: Uuid,
     pub name: String,
     pub kind: ProxyKind,
     pub host: String,
@@ -82,6 +80,8 @@ struct ProxyCredentials {
 struct ProxyDiskEntry {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    connection_version: Uuid,
     name: String,
     kind: ProxyKind,
     host: String,
@@ -219,6 +219,7 @@ fn entry_from_disk(disk: ProxyDiskEntry) -> Result<ProxyEntry> {
     };
     Ok(ProxyEntry {
         id: disk.id,
+        connection_version: disk.connection_version,
         name: disk.name,
         kind: disk.kind,
         host: disk.host,
@@ -261,6 +262,7 @@ fn disk_from_entry(
     };
     Ok(ProxyDiskEntry {
         id: entry.id.clone(),
+        connection_version: entry.connection_version,
         name: entry.name.clone(),
         kind: entry.kind.clone(),
         host: entry.host.clone(),
@@ -358,174 +360,33 @@ pub mod protected_proxy_serde {
 
 pub struct PreparedProxyTest {
     entry: ProxyEntry,
-    revision: Option<u64>,
+    preview: Option<TestSnapshot>,
 }
 
-struct TestTicket {
-    expected_revision: u64,
-    receiver: tokio::sync::watch::Receiver<u64>,
-}
-
-struct ManualTestGuard {
-    proxy_id: String,
-}
-
-impl Drop for ManualTestGuard {
-    fn drop(&mut self) {
-        let counts = MANUAL_TEST_COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        let mut counts = counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let remove = if let Some(count) = counts.get_mut(&self.proxy_id) {
-            *count = count.saturating_sub(1);
-            *count == 0
-        } else {
-            false
-        };
-        if remove {
-            counts.remove(&self.proxy_id);
-        }
-        drop(counts);
-        let sender = MANUAL_TEST_EPOCH.get_or_init(|| tokio::sync::watch::channel(0).0);
-        let next = (*sender.borrow()).wrapping_add(1);
-        sender.send_replace(next);
-    }
-}
-
-impl TestTicket {
-    fn is_cancelled(&self) -> bool {
-        *self.receiver.borrow() != self.expected_revision
-    }
-}
-
-fn revision_sender(proxy_id: &str) -> tokio::sync::watch::Sender<u64> {
-    let revisions = PROXY_TEST_REVISIONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut revisions = revisions
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    revisions
-        .entry(proxy_id.to_string())
-        .or_insert_with(|| tokio::sync::watch::channel(0).0)
-        .clone()
-}
-
-fn proxy_test_lock(proxy_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    if proxy_id.is_empty() {
-        return std::sync::Arc::new(tokio::sync::Mutex::new(()));
-    }
-    let locks = PROXY_TEST_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut locks = locks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks
-        .entry(proxy_id.to_string())
-        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
-}
-
-fn begin_manual_test(proxy_id: &str) -> Option<ManualTestGuard> {
-    if proxy_id.is_empty() {
-        return None;
-    }
-    let counts = MANUAL_TEST_COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut counts = counts
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *counts.entry(proxy_id.to_string()).or_insert(0) += 1;
-    Some(ManualTestGuard {
-        proxy_id: proxy_id.to_string(),
-    })
-}
-
-fn manual_test_is_active(proxy_id: &str) -> bool {
-    MANUAL_TEST_COUNTS
-        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(proxy_id)
-        .is_some_and(|count| *count > 0)
-}
-
-fn current_test_revision(proxy_id: &str) -> Option<u64> {
-    if proxy_id.is_empty() {
-        return None;
-    }
-    let sender = revision_sender(proxy_id);
-    let revision = *sender.borrow();
-    Some(revision)
-}
-
-fn invalidate_proxy_tests(proxy_id: &str) {
-    if proxy_id.is_empty() {
-        return;
-    }
-    let sender = revision_sender(proxy_id);
-    let next = (*sender.borrow()).wrapping_add(1);
-    sender.send_replace(next);
-}
-
-fn test_ticket(request: &PreparedProxyTest) -> Option<TestTicket> {
-    let expected_revision = request.revision?;
-    let sender = revision_sender(&request.entry.id);
-    Some(TestTicket {
-        expected_revision,
-        receiver: sender.subscribe(),
-    })
+struct ProxyTestJob {
+    manual: watch::Sender<bool>,
+    result: watch::Sender<Option<std::result::Result<TestSnapshot, String>>>,
 }
 
 fn prepare_proxy_tests(entries: Vec<ProxyEntry>) -> Vec<PreparedProxyTest> {
     entries
         .into_iter()
         .map(|entry| PreparedProxyTest {
-            revision: current_test_revision(&entry.id),
             entry,
+            preview: None,
         })
         .collect()
 }
 
-fn prepare_manual_test_request(request: &mut PreparedProxyTest) -> Result<()> {
-    if request.entry.id.is_empty() {
-        return Ok(());
-    }
-    // Resolve the latest durable entry while edits are excluded. This prevents
-    // a just-closed editor's stale React row from testing old credentials.
-    let _guard = PROXY_STORE_LOCK
-        .read()
-        .map_err(|_| anyhow::anyhow!("proxy store lock poisoned"))?;
-    let stored = load_unlocked()?
-        .proxies
-        .into_iter()
-        .find(|proxy| proxy.id == request.entry.id);
-    let current_revision = current_test_revision(&request.entry.id);
-    if let Some(stored) = stored {
-        request.entry = stored;
-    } else if request.revision != current_revision {
-        // A stored entry disappeared after this request was prepared. Do not
-        // revive it by testing and recording the stale frontend copy.
-        anyhow::bail!(TEST_CANCELLED_ERROR);
-    }
-
-    invalidate_proxy_tests(&request.entry.id);
-    request.revision = current_test_revision(&request.entry.id);
-    Ok(())
-}
-
-fn validate_background_test_request(request: &mut PreparedProxyTest) -> Result<()> {
-    if request.entry.id.is_empty() {
-        anyhow::bail!(TEST_CANCELLED_ERROR);
-    }
-    let _guard = PROXY_STORE_LOCK
-        .read()
-        .map_err(|_| anyhow::anyhow!("proxy store lock poisoned"))?;
-    if request.revision != current_test_revision(&request.entry.id) {
-        anyhow::bail!(TEST_CANCELLED_ERROR);
-    }
-    request.entry = load_unlocked()?
-        .proxies
-        .into_iter()
-        .find(|proxy| proxy.id == request.entry.id)
-        .ok_or_else(|| anyhow::anyhow!(TEST_CANCELLED_ERROR))?;
-    Ok(())
+fn same_connection(left: &ProxyEntry, right: &ProxyEntry) -> bool {
+    left.kind == right.kind
+        && left.host == right.host
+        && left.port == right.port
+        && left.username == right.username
+        && left.password == right.password
+        && left.credentials_unavailable == right.credentials_unavailable
+        && (!left.credentials_unavailable
+            || left.protected_credentials == right.protected_credentials)
 }
 
 type ProxyDuplicateKey = (ProxyKind, String, u16, String);
@@ -759,6 +620,7 @@ pub fn upsert_with_status(
     };
     let mut entry = ProxyEntry {
         id: request.id,
+        connection_version: existing.map_or_else(Uuid::new_v4, |proxy| proxy.connection_version),
         name,
         kind: request.kind,
         host: request.host,
@@ -799,6 +661,11 @@ pub fn upsert_with_status(
     }
     let existing_index = s.proxies.iter().position(|proxy| proxy.id == entry.id);
     let created = existing_index.is_none();
+    let connection_changed =
+        existing_index.is_none_or(|index| !same_connection(&s.proxies[index], &entry));
+    if connection_changed && !created {
+        entry.connection_version = Uuid::new_v4();
+    }
     let changed = existing_index
         .map(|index| s.proxies[index] != entry)
         .unwrap_or(true);
@@ -812,16 +679,10 @@ pub fn upsert_with_status(
     }
     if changed {
         save_with_credential_policy(&s, clear_credentials.then_some(entry.id.as_str()))?;
-        if !created {
-            // The edit is now durable. Wake and invalidate any test that was
-            // prepared from the previous configuration before releasing the
-            // short disk-write lock.
-            invalidate_proxy_tests(&entry.id);
-        }
     }
-    let test = changed.then(|| PreparedProxyTest {
-        revision: current_test_revision(&entry.id),
+    let test = connection_changed.then(|| PreparedProxyTest {
         entry: entry.clone(),
+        preview: None,
     });
     Ok((entry, created, changed, test))
 }
@@ -859,6 +720,7 @@ fn insert_or_reuse_dedup(
     if entry.id.is_empty() || store_data.proxies.iter().any(|proxy| proxy.id == entry.id) {
         entry.id = uuid::Uuid::new_v4().to_string();
     }
+    entry.connection_version = Uuid::new_v4();
     store_data.proxies.push(entry.clone());
     Ok((entry, true))
 }
@@ -942,10 +804,8 @@ pub fn delete(id: &str) -> Result<()> {
     let mut s = load_unlocked()?;
     s.proxies.retain(|p| p.id != id);
     save(&s)?;
-    invalidate_proxy_tests(id);
-    // Also wipe persisted test history.
     let mut hs = load_history_unlocked()?;
-    if hs.by_proxy.remove(id).is_some() {
+    if hs.tests_by_proxy.remove(id).is_some() {
         save_history(&hs)?;
     }
     Ok(())
@@ -953,16 +813,6 @@ pub fn delete(id: &str) -> Result<()> {
 
 pub fn get(id: &str) -> Result<Option<ProxyEntry>> {
     Ok(load()?.proxies.into_iter().find(|p| p.id == id))
-}
-
-pub fn resolve_for_use(entry: ProxyEntry) -> Result<ProxyEntry> {
-    if entry.id.is_empty() {
-        credentials_available(&entry)?;
-        return Ok(entry);
-    }
-    let stored = get(&entry.id)?.unwrap_or(entry);
-    credentials_available(&stored)?;
-    Ok(stored)
 }
 
 /// SOCKS5/HTTP CONNECT probe; returns RTT in ms on success.
@@ -1147,6 +997,113 @@ pub fn preview_bulk(text: &str, default_kind: ProxyKind) -> Result<BulkParsePrev
     Ok(parse_bulk_against(text, default_kind, &existing))
 }
 
+#[derive(Serialize)]
+pub struct BulkPreviewSession {
+    pub session: Uuid,
+    #[serde(flatten)]
+    pub preview: BulkParsePreview,
+}
+
+struct PreviewEntry {
+    proxy: ProxyEntry,
+    test: Option<(std::time::Instant, TestSnapshot)>,
+}
+
+struct PreviewSession {
+    entries: HashMap<String, PreviewEntry>,
+    last_used: std::time::Instant,
+}
+
+static PREVIEW_SESSIONS: OnceLock<Mutex<HashMap<Uuid, PreviewSession>>> = OnceLock::new();
+const PREVIEW_RESULT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const PREVIEW_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(1800);
+
+pub fn open_bulk_preview(text: &str, kind: ProxyKind) -> Result<BulkPreviewSession> {
+    let preview = preview_bulk(text, kind)?;
+    let session = Uuid::new_v4();
+    if preview.invalid.is_empty() && !preview.entries.is_empty() {
+        let entries = preview
+            .entries
+            .iter()
+            .cloned()
+            .map(|proxy| (proxy.id.clone(), PreviewEntry { proxy, test: None }))
+            .collect();
+        let mut sessions = PREVIEW_SESSIONS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|_| anyhow::anyhow!("proxy preview lock poisoned"))?;
+        sessions.retain(|_, preview| preview.last_used.elapsed() < PREVIEW_SESSION_TTL);
+        sessions.insert(
+            session,
+            PreviewSession {
+                entries,
+                last_used: std::time::Instant::now(),
+            },
+        );
+    }
+    Ok(BulkPreviewSession { session, preview })
+}
+
+pub fn close_bulk_preview(session: Uuid) {
+    if let Some(sessions) = PREVIEW_SESSIONS.get() {
+        if let Ok(mut sessions) = sessions.lock() {
+            sessions.remove(&session);
+        }
+    }
+}
+
+pub async fn test_bulk_preview(session: Uuid, id: &str) -> Result<TestSnapshot> {
+    let sessions = PREVIEW_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let proxy = {
+        let mut sessions = sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("proxy preview lock poisoned"))?;
+        let preview = sessions
+            .get_mut(&session)
+            .context("proxy import preview closed")?;
+        preview.last_used = std::time::Instant::now();
+        preview
+            .entries
+            .get(id)
+            .context("proxy import preview entry unavailable")?
+            .proxy
+            .clone()
+    };
+    let (_manual, priority) = watch::channel(true);
+    let _permits = acquire_test_capacity(priority).await?;
+    let mut snapshot = collect_test_snapshot(&proxy).await?;
+    snapshot.first_seen = snapshot.last_seen.clone();
+    if let Some(entry) = sessions
+        .lock()
+        .map_err(|_| anyhow::anyhow!("proxy preview lock poisoned"))?
+        .get_mut(&session)
+        .and_then(|preview| preview.entries.get_mut(id))
+    {
+        entry.test = Some((std::time::Instant::now(), snapshot.clone()));
+    }
+    Ok(snapshot)
+}
+
+pub fn attach_preview_results(session: Uuid, tests: &mut [PreparedProxyTest]) {
+    let preview = PREVIEW_SESSIONS
+        .get()
+        .and_then(|sessions| sessions.lock().ok()?.remove(&session));
+    let Some(mut preview) = preview else {
+        return;
+    };
+    for request in tests {
+        if let Some(entry) = preview.entries.remove(&request.entry.id) {
+            if let Some((tested_at, snapshot)) = entry.test {
+                if same_connection(&entry.proxy, &request.entry)
+                    && tested_at.elapsed() < PREVIEW_RESULT_TTL
+                {
+                    request.preview = Some(snapshot);
+                }
+            }
+        }
+    }
+}
+
 pub fn parse_bulk_strict(text: &str, default_kind: ProxyKind) -> Result<Vec<ProxyEntry>> {
     let preview = parse_bulk_against(text, default_kind, &[]);
     if !preview.invalid.is_empty() {
@@ -1230,8 +1187,8 @@ fn parse_one_checked(line: &str, default_kind: &ProxyKind) -> Result<ProxyEntry>
         }
     }
     normalize_entry(ProxyEntry {
-        // ID assigned now so pre-save test snapshots key under the kept uuid.
-        id: uuid::Uuid::new_v4().to_string(),
+        id: Uuid::new_v4().to_string(),
+        connection_version: Uuid::nil(),
         name: String::new(),
         kind,
         host: host.to_string(),
@@ -1277,6 +1234,7 @@ pub fn bulk_save_with_entries(
         if e.id.is_empty() || store_data.proxies.iter().any(|proxy| proxy.id == e.id) {
             e.id = uuid::Uuid::new_v4().to_string();
         }
+        e.connection_version = Uuid::new_v4();
         store_data.proxies.push(e.clone());
         added.push(e);
     }
@@ -1285,11 +1243,22 @@ pub fn bulk_save_with_entries(
     Ok((added, tests))
 }
 
-pub fn prepare_all_proxy_tests() -> Result<Vec<PreparedProxyTest>> {
-    let _guard = PROXY_STORE_LOCK
-        .read()
-        .map_err(|_| anyhow::anyhow!("proxy store lock poisoned"))?;
-    Ok(prepare_proxy_tests(load_unlocked()?.proxies))
+pub fn prepare_saved_proxy_tests(ids: Option<&HashSet<String>>) -> Result<Vec<PreparedProxyTest>> {
+    Ok(prepare_proxy_tests(
+        list()?
+            .into_iter()
+            .filter(|entry| ids.is_none_or(|ids| ids.contains(&entry.id)))
+            .collect(),
+    ))
+}
+
+pub(crate) fn renew_restored_connections(path: &std::path::Path) -> Result<HashSet<String>> {
+    let mut disk: ProxyDiskStore = serde_json::from_slice(&fs::read(path)?)?;
+    for proxy in &mut disk.proxies {
+        proxy.connection_version = Uuid::new_v4();
+    }
+    fs::write(path, serde_json::to_vec_pretty(&disk)?)?;
+    Ok(disk.proxies.into_iter().map(|proxy| proxy.id).collect())
 }
 
 #[cfg(test)]
@@ -1299,6 +1268,7 @@ mod bulk_import_tests {
     fn entry(kind: ProxyKind, host: &str, port: u16, username: &str) -> ProxyEntry {
         ProxyEntry {
             id: String::new(),
+            connection_version: Uuid::nil(),
             name: String::new(),
             kind,
             host: host.to_string(),
@@ -1350,6 +1320,7 @@ mod bulk_import_tests {
     fn legacy_credentials_migrate_to_a_protected_disk_entry() {
         let legacy = ProxyDiskEntry {
             id: "proxy-1".into(),
+            connection_version: Uuid::nil(),
             name: "proxy".into(),
             kind: ProxyKind::Socks5,
             host: "proxy.example".into(),
@@ -1374,6 +1345,7 @@ mod bulk_import_tests {
     fn credential_write_policy_preserves_replaces_and_clears_blobs() {
         let existing = ProxyDiskEntry {
             id: "proxy-1".into(),
+            connection_version: Uuid::nil(),
             name: "proxy".into(),
             kind: ProxyKind::Http,
             host: "proxy.example".into(),
@@ -1424,6 +1396,7 @@ mod bulk_import_tests {
         };
         let entry = ProxyEntry {
             id: "proxy-1".into(),
+            connection_version: Uuid::nil(),
             name: "renamed".into(),
             kind: ProxyKind::Https,
             host: "proxy.example".into(),
@@ -1550,6 +1523,7 @@ mod bulk_import_tests {
 
         let unavailable = ProxyEntry {
             id: "source-proxy".into(),
+            connection_version: Uuid::nil(),
             name: "protected".into(),
             kind: ProxyKind::Socks5,
             host: "proxy.example".into(),
@@ -1607,15 +1581,30 @@ mod bulk_import_tests {
     }
 
     #[test]
-    fn prepared_test_is_cancelled_when_proxy_revision_changes() {
-        let mut proxy = entry(ProxyKind::Socks5, "proxy.example", 1080, "user");
-        proxy.id = uuid::Uuid::new_v4().to_string();
-        let request = prepare_proxy_tests(vec![proxy]).pop().unwrap();
-        let ticket = test_ticket(&request).unwrap();
-
-        assert!(!ticket.is_cancelled());
-        invalidate_proxy_tests(&request.entry.id);
-        assert!(ticket.is_cancelled());
+    fn result_from_previous_connection_is_discarded() {
+        let _store = crate::store::TestStore::new();
+        let saved = upsert_dedup(entry(ProxyKind::Socks5, "127.0.0.1", 1080, "")).unwrap();
+        let request = |name: &str, port| ProxySaveRequest {
+            id: saved.id.clone(),
+            name: name.into(),
+            kind: saved.kind.clone(),
+            host: saved.host.clone(),
+            port,
+            country: String::new(),
+            notes: String::new(),
+            credentials: ProxyCredentialsUpdate::Keep,
+        };
+        let (renamed, _, _, test) = upsert_with_status(request("Renamed", 1080)).unwrap();
+        assert_eq!(renamed.connection_version, saved.connection_version);
+        assert!(test.is_none());
+        let (changed, _, _, test) = upsert_with_status(request("Renamed", 1081)).unwrap();
+        assert_ne!(changed.connection_version, saved.connection_version);
+        assert!(test.is_some());
+        assert_eq!(
+            verify_saved_connection(&saved).unwrap_err().to_string(),
+            TEST_CANCELLED_ERROR
+        );
+        assert!(verify_saved_connection(&changed).is_ok());
     }
 
     #[test]
@@ -1888,66 +1877,76 @@ async fn geo_check_via_until(
                 .and_then(|s| s.geo_checker)
                 .unwrap_or_else(|| "ipwho.is".into())
         });
-    let preferred = normalize_geo_provider(&requested_provider);
-    let mut fallback_errors = Vec::new();
-    let mut best = None;
-    let preferred_result =
-        tokio::time::timeout_at(deadline, geo_check_provider(entry, preferred.to_string()))
-            .await
-            .context(PROXY_TEST_TIMEOUT_ERROR)
-            .and_then(|result| result)
-            .and_then(|info| consider_geo_result(&mut best, info));
-    match preferred_result {
-        Ok(true) => return Ok(best.expect("complete geo result")),
-        Ok(false) => {}
-        Err(error) => fallback_errors.push(format!("{preferred}: {error}")),
-    }
+    let entry = entry.cloned();
+    lookup_geo(
+        geo_provider_order(&requested_provider),
+        deadline,
+        PREFERRED_GEO_HEAD_START,
+        move |provider| {
+            let entry = entry.clone();
+            async move { geo_check_provider(entry.as_ref(), provider.to_string()).await }
+        },
+    )
+    .await
+}
 
+async fn lookup_geo<F>(
+    providers: Vec<&'static str>,
+    deadline: tokio::time::Instant,
+    head_start: std::time::Duration,
+    mut query: impl FnMut(&'static str) -> F,
+) -> Result<GeoInfo>
+where
+    F: std::future::Future<Output = Result<GeoInfo>> + Send + 'static,
+{
+    let mut providers = providers.into_iter();
+    let preferred = providers.next().context("no geolocation providers")?;
+    let mut errors = Vec::new();
+    let mut best = None;
     let mut tasks = tokio::task::JoinSet::new();
-    if tokio::time::Instant::now() < deadline {
-        for provider in geo_provider_order(preferred).into_iter().skip(1) {
-            let entry = entry.cloned();
-            tasks.spawn(async move {
-                (
-                    provider,
-                    geo_check_provider(entry.as_ref(), provider.to_string()).await,
-                )
-            });
+    let request = query(preferred);
+    tasks.spawn(async move { (preferred, request.await) });
+
+    let preferred_deadline = deadline.min(tokio::time::Instant::now() + head_start);
+    if let Ok(Some(result)) = tokio::time::timeout_at(preferred_deadline, tasks.join_next()).await {
+        let (_, result) = result?;
+        match result.and_then(|info| consider_geo_result(&mut best, info)) {
+            Ok(true) => return Ok(best.expect("complete geo result")),
+            Ok(false) => {}
+            Err(error) => errors.push(format!("{preferred}: {error}")),
         }
     }
+
+    if tokio::time::Instant::now() < deadline {
+        for provider in providers {
+            let request = query(provider);
+            tasks.spawn(async move { (provider, request.await) });
+        }
+    }
+
     while !tasks.is_empty() {
         match tokio::time::timeout_at(deadline, tasks.join_next()).await {
-            Ok(Some(Ok((provider, result)))) => {
+            Ok(Some(result)) => {
+                let (provider, result) = result?;
                 match result.and_then(|info| consider_geo_result(&mut best, info)) {
                     Ok(true) => break,
                     Ok(false) => {}
-                    Err(error) => fallback_errors.push(format!("{provider}: {error}")),
+                    Err(error) => errors.push(format!("{provider}: {error}")),
                 }
             }
-            Ok(Some(Err(error))) => return Err(error.into()),
             Ok(None) => break,
             Err(_) => {
-                fallback_errors.push(PROXY_TEST_TIMEOUT_ERROR.to_string());
+                errors.push(PROXY_TEST_TIMEOUT_ERROR.to_string());
                 break;
             }
         }
     }
-    // Dropping the set cancels outstanding lookups, including on proxy edits.
-    drop(tasks);
-    if let Some(info) = best {
-        if info.provider != preferred {
-            eprintln!(
-                "[launcher] geo provider fallback succeeded: preferred={preferred}, actual={}",
-                info.provider
-            );
-        }
-        return Ok(info);
-    }
-
-    anyhow::bail!(
-        "geo lookup failed after starting with {preferred}: {}",
-        fallback_errors.join("; ")
-    )
+    best.ok_or_else(|| {
+        anyhow::anyhow!(
+            "geo lookup failed after starting with {preferred}: {}",
+            errors.join("; ")
+        )
+    })
 }
 
 /// Build an HTTP client routed through `entry`, or direct (system proxy
@@ -2358,21 +2357,32 @@ pub struct TestSnapshot {
     pub latitude: f64,
     pub longitude: f64,
     pub tcp_ms: Option<u128>,
+    #[serde(default)]
+    pub tcp_error: Option<String>,
     pub udp_ms: Option<u128>,
     pub udp_error: Option<String>,
     pub provider: String,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BatchTestResult {
-    pub snapshot: Option<TestSnapshot>,
-    pub error: Option<String>,
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct HistoryStore {
     #[serde(default)]
-    by_proxy: HashMap<String, Vec<TestSnapshot>>,
+    tests_by_proxy: HashMap<String, ProxyTestHistory>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ProxyTestHistory {
+    connection_version: Uuid,
+    snapshots: Vec<TestSnapshot>,
+}
+
+impl HistoryStore {
+    fn snapshots(&self, entry: &ProxyEntry) -> &[TestSnapshot] {
+        self.tests_by_proxy
+            .get(&entry.id)
+            .filter(|history| history.connection_version == entry.connection_version)
+            .map_or(&[], |history| history.snapshots.as_slice())
+    }
 }
 
 fn history_path() -> Result<PathBuf> {
@@ -2387,31 +2397,26 @@ fn load_history_unlocked() -> Result<HistoryStore> {
     store::load_json_with_backup(&path)
 }
 
-fn load_history() -> Result<HistoryStore> {
-    let _guard = PROXY_HISTORY_LOCK
-        .read()
-        .map_err(|_| anyhow::anyhow!("proxy history lock poisoned"))?;
-    load_history_unlocked()
-}
-
 fn save_history(s: &HistoryStore) -> Result<()> {
     let body = serde_json::to_string_pretty(s)?;
-    store::atomic_write(&history_path()?, body.as_bytes())?;
-    Ok(())
+    store::atomic_write(&history_path()?, body.as_bytes())
 }
 
-/// Persist a test result; same-IP entries collapse, capped at 50 per proxy.
-fn record_test(proxy_id: &str, mut snap: TestSnapshot) -> Result<TestSnapshot> {
-    if proxy_id.is_empty() {
-        if snap.first_seen.is_empty() {
-            snap.first_seen = snap.last_seen.clone();
-        }
-        return Ok(snap);
+fn record_test(entry: &ProxyEntry, snap: TestSnapshot) -> Result<TestSnapshot> {
+    let mut store = load_history_unlocked()?;
+    let history = store
+        .tests_by_proxy
+        .entry(entry.id.clone())
+        .or_insert_with(|| ProxyTestHistory {
+            connection_version: entry.connection_version,
+            snapshots: Vec::new(),
+        });
+    if history.connection_version != entry.connection_version {
+        history.connection_version = entry.connection_version;
+        history.snapshots.clear();
     }
-    let mut hs = load_history_unlocked()?;
-    let entries = hs.by_proxy.entry(proxy_id.into()).or_default();
-    let recorded = update_test_history(entries, snap);
-    save_history(&hs)?;
+    let recorded = update_test_history(&mut history.snapshots, snap);
+    save_history(&store)?;
     Ok(recorded)
 }
 
@@ -2427,6 +2432,7 @@ fn update_test_history(entries: &mut Vec<TestSnapshot>, mut snap: TestSnapshot) 
                 // A partial response must not erase known geo for this same IP.
                 last.last_seen = snap.last_seen;
                 last.tcp_ms = snap.tcp_ms;
+                last.tcp_error = snap.tcp_error;
                 last.udp_ms = snap.udp_ms;
                 last.udp_error = snap.udp_error;
             }
@@ -2445,47 +2451,52 @@ fn update_test_history(entries: &mut Vec<TestSnapshot>, mut snap: TestSnapshot) 
 }
 
 pub fn history(proxy_id: &str) -> Result<Vec<TestSnapshot>> {
-    let hs = load_history()?;
-    Ok(hs.by_proxy.get(proxy_id).cloned().unwrap_or_default())
-}
-
-pub fn latest_test(proxy_id: &str) -> Option<TestSnapshot> {
-    load_history()
-        .ok()
-        .and_then(|hs| hs.by_proxy.get(proxy_id).and_then(|v| v.last().cloned()))
+    let _guard = PROXY_HISTORY_LOCK
+        .read()
+        .map_err(|_| anyhow::anyhow!("proxy history lock poisoned"))?;
+    let entry = get(proxy_id)?.ok_or_else(|| anyhow::anyhow!(TEST_CANCELLED_ERROR))?;
+    Ok(load_history_unlocked()?.snapshots(&entry).to_vec())
 }
 
 pub fn catalog() -> Result<Vec<ProxyCatalogEntry>> {
-    // Read both stores in the same lock order as test persistence and deletion.
     let (proxies, history) = {
         let _history_guard = PROXY_HISTORY_LOCK
             .read()
             .map_err(|_| anyhow::anyhow!("proxy history lock poisoned"))?;
         (list()?, load_history_unlocked()?)
     };
-    let sorted = crate::display_order::sort_proxies(proxies)?;
-    Ok(join_catalog(sorted, history))
+    Ok(join_catalog(
+        crate::display_order::sort_proxies(proxies)?,
+        history,
+    ))
 }
 
-fn join_catalog(proxies: Vec<ProxyEntry>, mut history: HistoryStore) -> Vec<ProxyCatalogEntry> {
+fn join_catalog(proxies: Vec<ProxyEntry>, history: HistoryStore) -> Vec<ProxyCatalogEntry> {
     proxies
         .into_iter()
         .map(|proxy| ProxyCatalogEntry {
-            latest_test: history
-                .by_proxy
-                .remove(&proxy.id)
-                .and_then(|mut entries| entries.pop()),
+            latest_test: history.snapshots(&proxy).last().cloned(),
             metadata: proxy.into(),
         })
         .collect()
 }
 
-/// Most recent test that produced usable identity data (a public IP and an
-/// IANA timezone). Failed probes are persisted too, so `latest_test` can
-/// return an empty snapshot; callers that need real geo data must skip those.
-pub fn latest_successful_test(proxy_id: &str) -> Option<TestSnapshot> {
-    let hs = load_history().ok()?;
-    latest_successful_in(hs.by_proxy.get(proxy_id)?)
+pub fn launch_geo_fallback(entry: &ProxyEntry, require_timezone: bool) -> Option<TestSnapshot> {
+    let _guard = PROXY_HISTORY_LOCK.read().ok()?;
+    let history = load_history_unlocked().ok()?;
+    let snapshots = history.snapshots(entry);
+    if require_timezone {
+        latest_successful_in(snapshots)
+    } else {
+        snapshots
+            .iter()
+            .rev()
+            .find(|snapshot| {
+                !snapshot.ip.is_empty()
+                    && (!snapshot.country_code.is_empty() || !snapshot.timezone.is_empty())
+            })
+            .cloned()
+    }
 }
 
 fn latest_successful_in(entries: &[TestSnapshot]) -> Option<TestSnapshot> {
@@ -2505,68 +2516,58 @@ fn unix_now() -> String {
     format!("@{s}")
 }
 
-fn persist_test_result(
-    request: &PreparedProxyTest,
-    ticket: Option<&TestTicket>,
-    snap: TestSnapshot,
-) -> Result<TestSnapshot> {
-    if ticket.is_some_and(TestTicket::is_cancelled) {
-        anyhow::bail!(TEST_CANCELLED_ERROR);
+fn verify_saved_connection(entry: &ProxyEntry) -> Result<()> {
+    if load_unlocked()?.proxies.iter().any(|saved| {
+        saved.id == entry.id
+            && saved.connection_version == entry.connection_version
+            && same_connection(saved, entry)
+    }) {
+        Ok(())
+    } else {
+        anyhow::bail!(TEST_CANCELLED_ERROR)
     }
-    // Tests and proxy edits may complete together. Serialize their read/modify/
-    // write cycles, then re-check the revision after waiting for the lock.
-    let _history_guard = PROXY_HISTORY_LOCK
+}
+
+fn persist_test_result(entry: &ProxyEntry, snap: TestSnapshot) -> Result<TestSnapshot> {
+    let history_guard = PROXY_HISTORY_LOCK
         .write()
         .map_err(|_| anyhow::anyhow!("proxy history lock poisoned"))?;
-    let _store_guard = PROXY_STORE_LOCK
-        .write()
+    let store_guard = PROXY_STORE_LOCK
+        .read()
         .map_err(|_| anyhow::anyhow!("proxy store lock poisoned"))?;
-    if ticket.is_some_and(TestTicket::is_cancelled) {
-        anyhow::bail!(TEST_CANCELLED_ERROR);
-    }
-    let entry = &request.entry;
-    let recorded = record_test(&entry.id, snap)?;
-
-    // Backfill empty country tag on the stored entry.
-    if !recorded.country_code.is_empty() {
-        let mut store_data = load_unlocked()?;
-        if let Some(p) = store_data.proxies.iter_mut().find(|p| p.id == entry.id) {
-            if p.country.is_empty() || p.country == "—" {
-                p.country = recorded.country_code.clone();
-                save(&store_data)?;
-            }
-        }
-    }
-    drop(_store_guard);
-    drop(_history_guard);
-    if !entry.id.is_empty() {
-        crate::notify_store_changed("proxies");
-    }
+    verify_saved_connection(entry)?;
+    let recorded = record_test(entry, snap)?;
+    drop(store_guard);
+    drop(history_guard);
+    crate::notify_store_changed("proxies");
     Ok(recorded)
 }
 
-async fn collect_test_snapshot(entry: &ProxyEntry, lane: TestLane) -> Result<TestSnapshot> {
-    // Background work is capped below the global limit, permanently reserving
-    // capacity for manual tests. Acquiring the background permit first also
-    // prevents a queue of scheduled tests from getting ahead of manual work.
+async fn acquire_test_capacity(
+    mut manual: watch::Receiver<bool>,
+) -> Result<(SemaphorePermit<'static>, Option<SemaphorePermit<'static>>)> {
     let background_limit = BACKGROUND_TEST_LIMIT
         .get_or_init(|| tokio::sync::Semaphore::new(BACKGROUND_TEST_CONCURRENCY));
-    let _background_permit = match lane {
-        TestLane::Manual => None,
-        TestLane::Background => Some(
-            background_limit
-                .acquire()
-                .await
-                .map_err(|_| anyhow::anyhow!("background proxy test queue closed"))?,
-        ),
-    };
-    let concurrency =
+    let total_limit =
         TEST_CONCURRENCY.get_or_init(|| tokio::sync::Semaphore::new(BULK_TEST_CONCURRENCY));
-    let _test_permit = concurrency
-        .acquire()
-        .await
-        .map_err(|_| anyhow::anyhow!("proxy test queue closed"))?;
+    if !*manual.borrow_and_update() {
+        let background = tokio::select! {
+            biased;
+            _ = manual.changed() => None,
+            permit = background_limit.acquire() => Some(permit?),
+        };
+        if let Some(background) = background {
+            tokio::select! {
+                biased;
+                _ = manual.changed() => {}
+                permit = total_limit.acquire() => return Ok((permit?, Some(background))),
+            }
+        }
+    }
+    Ok((total_limit.acquire().await?, None))
+}
 
+async fn collect_test_snapshot(entry: &ProxyEntry) -> Result<TestSnapshot> {
     let now = unix_now();
     // Each concurrent probe has a five-second budget. Assemble completed
     // results after those deadlines so a slow optional probe cannot erase geo.
@@ -2580,35 +2581,32 @@ async fn collect_test_snapshot(entry: &ProxyEntry, lane: TestLane) -> Result<Tes
     let geo_probe = geo_check(entry, None);
     let (tcp_res, udp_res, geo_res) = tokio::join!(probe(entry), udp_probe, geo_probe);
 
-    // TCP failure → zero geo so snapshot reads "Failed, no IP".
-    let tcp_failed = tcp_res.is_err();
-    let (ip, country_code, country, region, city, isp, tz, lat, lng, provider) =
-        match (&geo_res, tcp_failed) {
-            (Ok(g), false) => (
-                g.ip.clone(),
-                g.country_code.clone(),
-                g.country.clone(),
-                g.region.clone(),
-                g.city.clone(),
-                g.isp.clone(),
-                g.timezone.clone(),
-                g.latitude,
-                g.longitude,
-                g.provider.clone(),
-            ),
-            _ => (
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                0.0,
-                0.0,
-                String::new(),
-            ),
-        };
+    let (ip, country_code, country, region, city, isp, tz, lat, lng, provider) = match geo_res {
+        Ok(g) => (
+            g.ip.clone(),
+            g.country_code.clone(),
+            g.country.clone(),
+            g.region.clone(),
+            g.city.clone(),
+            g.isp.clone(),
+            g.timezone.clone(),
+            g.latitude,
+            g.longitude,
+            g.provider.clone(),
+        ),
+        _ => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0.0,
+            0.0,
+            String::new(),
+        ),
+    };
 
     Ok(TestSnapshot {
         first_seen: String::new(),
@@ -2622,6 +2620,7 @@ async fn collect_test_snapshot(entry: &ProxyEntry, lane: TestLane) -> Result<Tes
         timezone: tz,
         latitude: lat,
         longitude: lng,
+        tcp_error: tcp_res.as_ref().err().map(|error| error.to_string()),
         tcp_ms: tcp_res.ok(),
         udp_ms: udp_res
             .as_ref()
@@ -2633,217 +2632,100 @@ async fn collect_test_snapshot(entry: &ProxyEntry, lane: TestLane) -> Result<Tes
     })
 }
 
-async fn collect_test_snapshot_or_cancel(
-    request: &PreparedProxyTest,
-    lane: TestLane,
-    ticket: &mut Option<TestTicket>,
+async fn run_saved_test(
+    request: PreparedProxyTest,
+    manual: watch::Receiver<bool>,
 ) -> Result<TestSnapshot> {
-    let Some(ticket) = ticket.as_mut() else {
-        return collect_test_snapshot(&request.entry, lane).await;
-    };
-    if ticket.is_cancelled() {
-        anyhow::bail!(TEST_CANCELLED_ERROR);
+    if let Some(snapshot) = request.preview {
+        return persist_test_result(&request.entry, snapshot);
     }
-
-    tokio::select! {
-        biased;
-        _ = ticket.receiver.changed() => Err(anyhow::anyhow!(TEST_CANCELLED_ERROR)),
-        result = collect_test_snapshot(&request.entry, lane) => result,
+    let _permits = acquire_test_capacity(manual).await?;
+    {
+        let _guard = PROXY_STORE_LOCK
+            .read()
+            .map_err(|_| anyhow::anyhow!("proxy store lock poisoned"))?;
+        verify_saved_connection(&request.entry)?;
     }
+    let snapshot = collect_test_snapshot(&request.entry).await?;
+    persist_test_result(&request.entry, snapshot)
 }
 
-async fn retry_delay_or_cancel(ticket: &mut Option<TestTicket>) -> Result<()> {
-    let delay = tokio::time::sleep(std::time::Duration::from_secs(1));
-    let Some(ticket) = ticket.as_mut() else {
-        delay.await;
-        return Ok(());
-    };
-    if ticket.is_cancelled() {
-        anyhow::bail!(TEST_CANCELLED_ERROR);
-    }
-
-    tokio::select! {
-        biased;
-        _ = ticket.receiver.changed() => Err(anyhow::anyhow!(TEST_CANCELLED_ERROR)),
-        _ = delay => Ok(()),
-    }
-}
-
-fn test_snapshot_is_complete(snapshot: &TestSnapshot) -> bool {
-    snapshot.tcp_ms.is_some() && !snapshot.ip.is_empty()
-}
-
-async fn acquire_proxy_test_lock_or_cancel(
-    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    ticket: &mut Option<TestTicket>,
-) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-    let Some(ticket) = ticket.as_mut() else {
-        return Ok(lock.lock_owned().await);
-    };
-    if ticket.is_cancelled() {
-        anyhow::bail!(TEST_CANCELLED_ERROR);
-    }
-
-    tokio::select! {
-        biased;
-        _ = ticket.receiver.changed() => Err(anyhow::anyhow!(TEST_CANCELLED_ERROR)),
-        guard = lock.lock_owned() => Ok(guard),
-    }
-}
-
-async fn wait_for_manual_test_to_finish(
-    proxy_id: &str,
-    ticket: &mut Option<TestTicket>,
-) -> Result<()> {
-    if proxy_id.is_empty() {
-        return Ok(());
-    }
-    let epoch = MANUAL_TEST_EPOCH.get_or_init(|| tokio::sync::watch::channel(0).0);
-    let mut epoch_changes = epoch.subscribe();
-    loop {
-        if !manual_test_is_active(proxy_id) {
-            return Ok(());
-        }
-        let Some(ticket) = ticket.as_mut() else {
-            let _ = epoch_changes.changed().await;
-            continue;
-        };
-        if ticket.is_cancelled() {
-            anyhow::bail!(TEST_CANCELLED_ERROR);
-        }
-        tokio::select! {
-            biased;
-            _ = ticket.receiver.changed() => return Err(anyhow::anyhow!(TEST_CANCELLED_ERROR)),
-            _ = epoch_changes.changed() => {}
-        }
-    }
-}
-
-async fn full_test_with_retry_in_lane(
-    mut request: PreparedProxyTest,
-    max_attempts: usize,
-    lane: TestLane,
-) -> Result<TestSnapshot> {
-    let _manual_guard = matches!(lane, TestLane::Manual)
-        .then(|| begin_manual_test(&request.entry.id))
-        .flatten();
-    if matches!(lane, TestLane::Manual) {
-        // A user-requested test supersedes queued/running automatic work for
-        // this proxy. Other proxies remain fully parallel.
-        prepare_manual_test_request(&mut request)?;
-    } else {
-        let mut waiting_ticket = test_ticket(&request);
-        wait_for_manual_test_to_finish(&request.entry.id, &mut waiting_ticket).await?;
-        validate_background_test_request(&mut request)?;
-    }
-    let attempts = max_attempts.max(1);
-    let mut ticket = test_ticket(&request);
-    let _proxy_guard =
-        acquire_proxy_test_lock_or_cancel(proxy_test_lock(&request.entry.id), &mut ticket).await?;
-    let mut last_snapshot = None;
-    let mut last_error = None;
-
-    for attempt in 0..attempts {
-        match collect_test_snapshot_or_cancel(&request, lane, &mut ticket).await {
-            Ok(snapshot) if test_snapshot_is_complete(&snapshot) => {
-                return persist_test_result(&request, ticket.as_ref(), snapshot);
+async fn scheduled_test(request: PreparedProxyTest, lane: TestLane) -> Result<TestSnapshot> {
+    let key = (request.entry.id.clone(), request.entry.connection_version);
+    let jobs = PROXY_TEST_JOBS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut result = {
+        let mut active = jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("proxy test queue lock poisoned"))?;
+        if let Some(job) = active.get(&key) {
+            if matches!(lane, TestLane::Manual) {
+                job.manual.send_if_modified(|manual| {
+                    if *manual {
+                        return false;
+                    }
+                    *manual = true;
+                    true
+                });
             }
-            Ok(snapshot) => last_snapshot = Some(snapshot),
-            Err(error) => last_error = Some(error),
-        }
-
-        if attempt + 1 < attempts {
-            retry_delay_or_cancel(&mut ticket).await?;
-        }
-    }
-
-    if let Some(snapshot) = last_snapshot {
-        persist_test_result(&request, ticket.as_ref(), snapshot)
-    } else {
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("proxy test did not run")))
-    }
-}
-
-/// Run one user-requested TCP + UDP + geo test, persist it into history, and
-/// auto-fill the country tag. Manual tests use the priority lane.
-pub async fn full_test(entry: &ProxyEntry) -> Result<TestSnapshot> {
-    let request = PreparedProxyTest {
-        revision: current_test_revision(&entry.id),
-        entry: entry.clone(),
-    };
-    full_test_with_retry_in_lane(request, 1, TestLane::Manual).await
-}
-
-/// Automatic one-off tests (for API-created profiles) share the capped
-/// background lane so they cannot consume capacity reserved for UI actions.
-pub async fn full_test_background(entry: &ProxyEntry) -> Result<TestSnapshot> {
-    let request = PreparedProxyTest {
-        revision: current_test_revision(&entry.id),
-        entry: entry.clone(),
-    };
-    full_test_with_retry_in_lane(request, 1, TestLane::Background).await
-}
-
-pub async fn full_test_batch_background(
-    requests: Vec<PreparedProxyTest>,
-    max_attempts: usize,
-) -> Vec<BatchTestResult> {
-    let count = requests.len();
-    let mut queue: VecDeque<(usize, PreparedProxyTest)> =
-        requests.into_iter().enumerate().collect();
-    let mut tasks = tokio::task::JoinSet::new();
-    while tasks.len() < BULK_TEST_CONCURRENCY {
-        let Some((index, request)) = queue.pop_front() else {
-            break;
-        };
-        tasks.spawn(async move {
-            (
-                index,
-                full_test_with_retry_in_lane(request, max_attempts, TestLane::Background).await,
-            )
-        });
-    }
-
-    let mut results: Vec<Option<BatchTestResult>> = (0..count).map(|_| None).collect();
-    while let Some(joined) = tasks.join_next().await {
-        if let Ok((index, result)) = joined {
-            let result = match result {
-                Ok(snapshot) => BatchTestResult {
-                    snapshot: Some(snapshot),
-                    error: None,
-                },
-                Err(error) => BatchTestResult {
-                    snapshot: None,
-                    error: Some(error.to_string()),
-                },
-            };
-            results[index] = Some(result);
-        }
-        while tasks.len() < BULK_TEST_CONCURRENCY {
-            let Some((index, request)) = queue.pop_front() else {
-                break;
-            };
-            tasks.spawn(async move {
-                (
-                    index,
-                    full_test_with_retry_in_lane(request, max_attempts, TestLane::Background).await,
-                )
+            job.result.subscribe()
+        } else {
+            let (manual, priority) = watch::channel(matches!(lane, TestLane::Manual));
+            let (result, receiver) = watch::channel(None);
+            let job = Arc::new(ProxyTestJob { manual, result });
+            active.insert(key.clone(), Arc::clone(&job));
+            tokio::spawn(async move {
+                let outcome = tokio::spawn(run_saved_test(request, priority))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result.map_err(|error| error.to_string()));
+                let mut active = jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                job.result.send_replace(Some(outcome));
+                active.remove(&key);
             });
+            receiver
         }
-    }
-
-    results
-        .into_iter()
-        .map(|result| {
-            result.unwrap_or_else(|| BatchTestResult {
-                snapshot: None,
-                error: Some("proxy test task did not complete".to_string()),
-            })
-        })
-        .collect()
+    };
+    let outcome = result.wait_for(Option::is_some).await?;
+    outcome
+        .as_ref()
+        .expect("completed proxy test")
+        .clone()
+        .map_err(anyhow::Error::msg)
 }
 
-/// Fallback country → IANA timezone for providers that omit timezone.
+pub async fn full_test(id: &str) -> Result<TestSnapshot> {
+    let entry = get(id)?.ok_or_else(|| anyhow::anyhow!(TEST_CANCELLED_ERROR))?;
+    scheduled_test(
+        PreparedProxyTest {
+            entry,
+            preview: None,
+        },
+        TestLane::Manual,
+    )
+    .await
+}
+
+pub async fn full_test_background(entry: &ProxyEntry) -> Result<TestSnapshot> {
+    scheduled_test(
+        PreparedProxyTest {
+            entry: entry.clone(),
+            preview: None,
+        },
+        TestLane::Background,
+    )
+    .await
+}
+
+pub async fn full_test_batch_background(requests: Vec<PreparedProxyTest>) {
+    futures_util::future::join_all(requests.into_iter().map(|request| async {
+        if let Err(error) = scheduled_test(request, TestLane::Background).await {
+            if error.to_string() != TEST_CANCELLED_ERROR {
+                eprintln!("[launcher] automatic proxy test did not complete: {error}");
+            }
+        }
+    }))
+    .await;
+}
 pub fn country_to_timezone(cc: &str) -> &'static str {
     match cc.to_ascii_uppercase().as_str() {
         "US" => "America/New_York",
@@ -2895,8 +2777,8 @@ pub fn country_to_timezone(cc: &str) -> &'static str {
 #[cfg(test)]
 mod snapshot_tests {
     use super::{
-        consider_geo_result, join_catalog, latest_successful_in, update_test_history, GeoInfo,
-        HistoryStore, ProxyEntry, ProxyKind, TestSnapshot,
+        consider_geo_result, join_catalog, latest_successful_in, lookup_geo, update_test_history,
+        GeoInfo, HistoryStore, ProxyEntry, ProxyKind, ProxyTestHistory, TestSnapshot, Uuid,
     };
 
     fn snap(ip: &str, timezone: &str) -> TestSnapshot {
@@ -2913,6 +2795,7 @@ mod snapshot_tests {
             latitude: 0.0,
             longitude: 0.0,
             tcp_ms: None,
+            tcp_error: None,
             udp_ms: None,
             udp_error: None,
             provider: "test".into(),
@@ -2923,6 +2806,7 @@ mod snapshot_tests {
     fn catalog_joins_latest_result_by_id_without_replacing_configuration() {
         let proxy = |id: &str| ProxyEntry {
             id: id.into(),
+            connection_version: Uuid::nil(),
             name: id.into(),
             kind: ProxyKind::Socks5,
             host: "127.0.0.1".into(),
@@ -2936,20 +2820,32 @@ mod snapshot_tests {
         };
         let success = snap("203.0.113.7", "America/Los_Angeles");
         let history = HistoryStore {
-            by_proxy: [
-                ("other".into(), vec![success.clone()]),
-                ("failed".into(), vec![success.clone(), snap("", "")]),
-                ("tested".into(), vec![success]),
+            tests_by_proxy: [
+                ("other", vec![success.clone()]),
+                ("failed", vec![success.clone(), snap("", "")]),
+                ("tested", vec![success.clone()]),
+                ("old-connection", vec![success]),
             ]
             .into_iter()
+            .map(|(id, snapshots)| {
+                (
+                    id.into(),
+                    ProxyTestHistory {
+                        connection_version: Uuid::nil(),
+                        snapshots,
+                    },
+                )
+            })
             .collect(),
         };
+        let mut changed = proxy("old-connection");
+        changed.connection_version = Uuid::new_v4();
         let catalog = join_catalog(
-            vec![proxy("tested"), proxy("new"), proxy("failed")],
+            vec![proxy("tested"), proxy("new"), proxy("failed"), changed],
             history,
         );
         let json = serde_json::to_value(catalog).unwrap();
-        assert_eq!(json.as_array().unwrap().len(), 3);
+        assert_eq!(json.as_array().unwrap().len(), 4);
         assert_eq!(json[0]["id"], "tested");
         assert_eq!(json[0]["country"], "CN");
         assert_eq!(json[0]["latest_test"]["country_code"], "US");
@@ -2959,6 +2855,86 @@ mod snapshot_tests {
         assert_eq!(json[1]["id"], "new");
         assert!(json[1]["latest_test"].is_null());
         assert_eq!(json[2]["latest_test"]["ip"], "");
+        assert!(json[3]["latest_test"].is_null());
+    }
+
+    #[tokio::test]
+    async fn saved_tests_share_one_result_and_preview_stays_in_memory_until_save() {
+        use super::*;
+        let test = crate::store::TestStore::new();
+        let opened = open_bulk_preview("socks5://127.0.0.1:1", ProxyKind::Socks5).unwrap();
+        let proxy = opened.preview.entries.into_iter().next().unwrap();
+        let sample = snap("", "");
+        let mut sessions = PREVIEW_SESSIONS.get().unwrap().lock().unwrap();
+        sessions
+            .get_mut(&opened.session)
+            .unwrap()
+            .entries
+            .get_mut(&proxy.id)
+            .unwrap()
+            .test = Some((std::time::Instant::now(), sample.clone()));
+        drop(sessions);
+        assert!(!test.root.join("proxies-history.json").exists());
+        let (added, mut tests) = bulk_save_with_entries(vec![proxy]).unwrap();
+        attach_preview_results(opened.session, &mut tests);
+        let prepared = tests.pop().unwrap();
+        assert!(prepared.preview.is_some());
+        let (background, manual) = tokio::join!(
+            scheduled_test(prepared, TestLane::Background),
+            full_test(&added[0].id)
+        );
+        assert_eq!(background.unwrap().last_seen, manual.unwrap().last_seen);
+        assert_eq!(history(&added[0].id).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_background_test_can_take_reserved_manual_capacity() {
+        use super::*;
+        let background_limit = BACKGROUND_TEST_LIMIT
+            .get_or_init(|| tokio::sync::Semaphore::new(BACKGROUND_TEST_CONCURRENCY));
+        let _background_slots = background_limit
+            .acquire_many(BACKGROUND_TEST_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let (manual, priority) = watch::channel(false);
+        let mut waiting = Box::pin(acquire_test_capacity(priority));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        manual.send_replace(true);
+        let (_, background) = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(background.is_none());
+    }
+
+    #[tokio::test]
+    async fn slow_preferred_provider_leaves_time_for_fallback() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let fallback = lookup_geo(
+            vec!["preferred", "fallback"],
+            deadline,
+            std::time::Duration::from_millis(10),
+            |provider| async move {
+                if provider == "preferred" {
+                    std::future::pending::<()>().await;
+                }
+                Ok(GeoInfo {
+                    ip: "203.0.113.10".into(),
+                    country_code: "US".into(),
+                    country: "United States".into(),
+                    region: String::new(),
+                    city: "Los Angeles".into(),
+                    isp: String::new(),
+                    timezone: "America/Los_Angeles".into(),
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    provider: provider.into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback.provider, "fallback");
     }
 
     #[test]
@@ -3098,6 +3074,7 @@ mod launch_tests {
         });
         let entry = ProxyEntry {
             id: String::new(),
+            connection_version: Uuid::nil(),
             name: "unresponsive proxy".into(),
             kind: ProxyKind::Socks5,
             host: "127.0.0.1".into(),

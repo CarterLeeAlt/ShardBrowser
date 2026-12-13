@@ -1593,6 +1593,7 @@ mod tests {
             meta: crate::profile::StoredMeta {
                 inline_proxy: Some(crate::proxy::ProxyEntry {
                     id: String::new(),
+                    connection_version: uuid::Uuid::nil(),
                     name: "inline".into(),
                     kind: crate::proxy::ProxyKind::Socks5,
                     host: "proxy.example".into(),

@@ -2800,6 +2800,7 @@ type ProxyTestSnapshot = {
   latitude: number;
   longitude: number;
   tcp_ms: number | null;
+  tcp_error: string | null;
   udp_ms: number | null;
   udp_error: string | null;
   provider: string;
@@ -2819,11 +2820,11 @@ function proxyTestFailureReason(snapshot: ProxyTestSnapshot): string | null {
 
 function measuredProxyExit(proxy: CatalogProxy): ProxyTestSnapshot | null {
   const snapshot = proxy.latest_test;
-  return snapshot && proxyTestFailureReason(snapshot) == null ? snapshot : null;
+  return snapshot?.ip.trim() ? snapshot : null;
 }
 
 function proxyResultLabel(proxy: CatalogProxy) {
-  if (!proxy.latest_test) return tr("not tested");
+  if (!proxy.latest_test) return tr("Awaiting proxy test");
   return tr("Proxy test failed");
 }
 
@@ -2836,29 +2837,19 @@ function proxyTestIsActive(snapshot: ProxyTestSnapshot): boolean {
 /// flight, including single-row tests started elsewhere in the UI.
 async function testProxiesIncrementally(
   entries: ProxyEntry[],
+  test: (entry: ProxyEntry) => Promise<ProxyTestSnapshot>,
   onResult: (result: ProxyBatchTestResult) => void,
 ): Promise<ProxyBatchTestResult[]> {
-  const results = new Array<ProxyBatchTestResult>(entries.length);
-  let nextIndex = 0;
-  const worker = async () => {
-    while (nextIndex < entries.length) {
-      const index = nextIndex;
-      nextIndex += 1;
-      const entry = entries[index];
-      let result: ProxyBatchTestResult;
-      try {
-        const snapshot = await invoke<ProxyTestSnapshot>("proxy_full_test", { entry });
-        result = { index, snapshot, error: null };
-      } catch (error) {
-        result = { index, snapshot: null, error: String(error) };
-      }
-      results[index] = result;
-      onResult(result);
+  return Promise.all(entries.map(async (entry, index) => {
+    let result: ProxyBatchTestResult;
+    try {
+      result = { index, snapshot: await test(entry), error: null };
+    } catch (error) {
+      result = { index, snapshot: null, error: String(error) };
     }
-  };
-  const workerCount = Math.min(entries.length, 5);
-  await Promise.all(Array.from({ length: workerCount }, worker));
-  return results;
+    onResult(result);
+    return result;
+  }));
 }
 
 function ProxiesView() {
@@ -2868,6 +2859,8 @@ function ProxiesView() {
   const [editing, setEditing] = useState<ProxyEntry | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
+  const batchRunning = useRef(false);
+  const [testProgress, setTestProgress] = useState<{ done: number; total: number } | null>(null);
   const [infoFor, setInfoFor] = useState<{ id: string; anchor: { x: number; y: number } } | null>(null);
   const infoProxy = infoFor && proxies.find((p) => p.id === infoFor.id);
   const [proxySel, setProxySel] = useState<Set<string>>(new Set());
@@ -2972,9 +2965,10 @@ function ProxiesView() {
   }, [profiles]);
 
   const fullTest = async (p: ProxyEntry) => {
+    if (busy[p.id]) return;
     setBusy((s) => ({ ...s, [p.id]: true }));
     try {
-      await invoke<ProxyTestSnapshot>("proxy_full_test", { entry: p });
+      await invoke<ProxyTestSnapshot>("proxy_full_test", { id: p.id });
       await reload();
     } catch (e) {
       toast.err(`${p.name || p.host}: ${e}`);
@@ -2995,18 +2989,33 @@ function ProxiesView() {
 
   // Each proxy reports independently while the backend keeps at most five
   // tests in flight. A slow timeout no longer withholds completed row results.
-  const bulkTest = async () => {
-    const ids = [...proxySel];
-    if (ids.length === 0) return;
-    const targets = proxies.filter((p) => proxySel.has(p.id));
-    toast.info(tr("Testing {0} prox{1}…", ids.length, ids.length === 1 ? "y" : "ies"));
+  const bulkTest = async (all: boolean) => {
+    if (batchRunning.current) return;
+    batchRunning.current = true;
+    let targets: CatalogProxy[];
+    try {
+      const entries = await invoke<CatalogProxy[]>("proxy_list");
+      targets = all ? entries : entries.filter((proxy) => proxySel.has(proxy.id));
+    } catch (error) {
+      toast.err(tr("Bulk test failed: {0}", tr(String(error))));
+      batchRunning.current = false;
+      return;
+    }
+    if (!targets.length) {
+      batchRunning.current = false;
+      return;
+    }
+    setTestProgress({ done: 0, total: targets.length });
+    toast.info(tr("Testing {0} prox{1}…", targets.length, targets.length === 1 ? "y" : "ies"));
     setBusy((state) => {
       const next = { ...state };
       for (const target of targets) next[target.id] = true;
       return next;
     });
     try {
-      const results = await testProxiesIncrementally(targets, (result) => {
+      const results = await testProxiesIncrementally(targets, (entry) =>
+        invoke<ProxyTestSnapshot>("proxy_full_test", { id: entry.id }), (result) => {
+        setTestProgress((progress) => progress ? { ...progress, done: progress.done + 1 } : null);
         const target = targets[result.index];
         if (!target) return;
         setBusy((state) => ({ ...state, [target.id]: false }));
@@ -3029,6 +3038,8 @@ function ProxiesView() {
     } catch (e) {
       toast.err(tr("Bulk test failed: {0}", tr(String(e))));
     } finally {
+      batchRunning.current = false;
+      setTestProgress(null);
       setBusy((state) => {
         const next = { ...state };
         for (const target of targets) next[target.id] = false;
@@ -3103,6 +3114,10 @@ function ProxiesView() {
     }
   };
 
+  const testAllLabel = testProgress
+    ? tr("Proxies tested {0}/{1}", testProgress.done, testProgress.total)
+    : tr("Test all proxies");
+
   return (
     <DndContext
       {...sort}
@@ -3110,11 +3125,23 @@ function ProxiesView() {
     >
     <section className="page">
       <PageToolbar title={tr("Proxies")} search={{ value: search, onChange: setSearch }}>
+        <div className="proxy-test-all">
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => void bulkTest(true)}
+            disabled={loading || !proxies.length || testProgress !== null}
+            aria-label={testAllLabel}
+            aria-busy={testProgress !== null}
+          >{testProgress ? <Icon.Loader size={16} className="status-spinner" /> : <Icon.Refresh size={16} />}</button>
+          <span className="proxy-test-all-tooltip" aria-hidden="true">{testAllLabel}</span>
+        </div>
+        <span className="sr-only" role="status">{testProgress ? testAllLabel : ""}</span>
         <button className="btn-ghost" onClick={bulkImportClipboard} title={tr("Import proxies from the clipboard")}><Icon.Download size={16} /> {tr("Import")}</button>
         <button className="btn-primary" onClick={() => setBulkOpen(true)}><Plus /> {tr("New proxy")}</button>
       </PageToolbar>
       <SelectionBar count={proxySel.size}>
-        <button className="btn-ghost btn-sm" onClick={bulkTest}><Icon.Refresh size={16} /> {tr("Test")}</button>
+        <button className="btn-ghost btn-sm" onClick={() => void bulkTest(false)} disabled={testProgress !== null}><Icon.Refresh size={16} /> {tr("Test")}</button>
         <button className="btn-ghost btn-sm" onClick={copySelectedProxies}><Copy size={16} /> {tr("Copy selected proxies")}</button>
         <button
           className="btn-ghost btn-sm danger"
@@ -3173,7 +3200,7 @@ function ProxiesView() {
               disabledReason={isLocked ? tr("Stop the browser using this proxy before reordering") : search.trim() ? tr("Clear search to reorder proxies") : renaming?.id === p.id ? tr("Finish renaming before reordering") : undefined}
               onContextMenu={(e) =>
                 ctx.open(e, [
-                  { label: tr("Test (TCP/UDP/geo)"), onClick: () => fullTest(p) },
+                  { label: tr("Test (TCP/UDP/geo)"), onClick: () => fullTest(p), disabled: isBusy },
                   { label: tr("View details"), onClick: () => setInfoFor({ id: p.id, anchor: { x: e.clientX, y: e.clientY } }) },
                   {
                     label: tr("Edit"),
@@ -3253,13 +3280,13 @@ function ProxiesView() {
                   </span>
                 </div>
                 <div className="proxy-test-cell">
-                  {!r && !isBusy && <span className="muted small">{tr("not tested")}</span>}
+                  {!r && !isBusy && <span className="muted small">{tr("Awaiting proxy test")}</span>}
                   {isBusy && <span className="muted small">{tr("testing…")}</span>}
                   {r && !isBusy && (
                     <div className="proxy-test">
                       <span
                         className={`status-pill ${isActive ? "status-active" : "status-failed status-unavailable"}`}
-                        title={isActive ? `TCP ${r.tcp_ms} ms` : (testFailure ?? tr("Proxy test failed"))}
+                        title={[r.tcp_ms == null ? null : `TCP ${r.tcp_ms} ms`, testFailure].filter(Boolean).join(" · ")}
                       >
                         {isActive ? tr("Active") : tr("Failed")}
                       </span>
@@ -3276,7 +3303,7 @@ function ProxiesView() {
                           UDP
                         </button>
                       )}
-                      {r.udp_ms == null && (
+                      {r.udp_ms == null && p.kind === "socks5" && (
                         <button
                           type="button"
                           className="status-pill status-no-udp status-unavailable status-link"
@@ -3286,8 +3313,14 @@ function ProxiesView() {
                           UDP
                         </button>
                       )}
-                      {isActive && r.ip && (
+                      {p.kind !== "socks5" && <span className="status-pill" title={tr("UDP is only tested for SOCKS5")}>{tr("UDP not applicable")}</span>}
+                      {r.ip ? (
                         <span className="test-ip mono small" title={r.isp}>{r.ip}</span>
+                      ) : (
+                        <span className="proxy-exit-failure muted small">
+                          {r.tcp_ms != null && <span>TCP {r.tcp_ms} ms</span>}
+                          <span>{tr("Proxy test did not return an exit IP")}</span>
+                        </span>
                       )}
                     </div>
                   )}
@@ -3368,8 +3401,6 @@ function ProxyInfoPopover({
   // Clamp inside viewport to avoid clipping at the right edge.
   const left = Math.min(anchor.x, window.innerWidth - 360);
   const top = Math.min(anchor.y + 8, window.innerHeight - 320);
-  const latestFailure = latest ? proxyTestFailureReason(latest) : null;
-
   return (
     <div className="proxy-popover" style={{ left, top }} onClick={(e) => e.stopPropagation()}>
       <div className="popover-section">
@@ -3400,18 +3431,19 @@ function ProxyInfoPopover({
               </div>
             )}
             <div className="pop-row pop-row-split">
-              <span className={`pop-pill ${latestFailure == null ? "ok" : "err"}`} title={latestFailure ?? undefined}>
-                TCP {latestFailure == null ? `${latest.tcp_ms} ms` : "✗"}
+              <span className={`pop-pill ${latest.tcp_ms != null ? "ok" : "err"}`} title={latest.tcp_error ? tr(latest.tcp_error) : undefined}>
+                TCP {latest.tcp_ms != null ? `${latest.tcp_ms} ms` : "✗"}
               </span>
-              {proxy.kind === "socks5" && (
+              {proxy.kind === "socks5" ? (
                 <span
                   className={`pop-pill ${latest.udp_ms != null ? "ok" : "err"}`}
-                  title={latest.udp_error ?? undefined}
+                  title={latest.udp_error ? tr(latest.udp_error) : undefined}
                 >
                   UDP {latest.udp_ms != null ? `${latest.udp_ms} ms` : "✗"}
                 </span>
-              )}
+              ) : <span className="pop-pill">{tr("UDP not applicable")}</span>}
             </div>
+            {!latest.ip && <div className="pop-row">{tr("Proxy test did not return an exit IP")}</div>}
           </>
         ) : (
           <div className="muted small">{tr("Not tested yet — click ↻ on the row.")}</div>
@@ -3478,6 +3510,7 @@ type ProxyBulkParseIssue = {
 };
 
 type ProxyBulkParsePreview = {
+  session: string;
   entries: ProxyEntry[];
   invalid: ProxyBulkParseIssue[];
   duplicate_lines: number;
@@ -3489,14 +3522,29 @@ function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
   const [text, setText] = useState("");
   const [kind, setKind] = useState<ProxyEntry["kind"]>("socks5");
   const [rows, setRows] = useState<BulkRowState[]>([]);
+  const [previewSession, setPreviewSession] = useState<string | null>(null);
+  const previewRequest = useRef(0);
+  const [parsing, setParsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [parseIssues, setParseIssues] = useState<ProxyBulkParseIssue[]>([]);
   const [skipped, setSkipped] = useState({ duplicateLines: 0, existingDuplicates: 0 });
 
+  useEffect(() => () => { previewRequest.current += 1; }, []);
+  useEffect(() => {
+    if (!previewSession) return;
+    return () => { void invoke("proxy_preview_close", { session: previewSession }).catch(() => {}); };
+  }, [previewSession]);
+
   const parse = async () => {
     if (!text.trim()) { toast.err(tr("Nothing to parse")); return; }
+    setParsing(true);
+    const request = ++previewRequest.current;
     try {
       const preview = await invoke<ProxyBulkParsePreview>("proxy_bulk_parse", { text, kind });
+      if (request !== previewRequest.current) {
+        void invoke("proxy_preview_close", { session: preview.session }).catch(() => {});
+        return;
+      }
       setParseIssues(preview.invalid);
       setSkipped({
         duplicateLines: preview.duplicate_lines,
@@ -3511,19 +3559,24 @@ function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
         toast.info(duplicateCount > 0 ? tr("No new proxies: every valid line is a duplicate") : tr("No valid proxy lines found"));
         return;
       }
+      setPreviewSession(preview.session);
       setRows(preview.entries.map((entry) => ({ entry, selected: true, status: "idle" })));
       if (duplicateCount > 0) {
         toast.info(tr("Skipped {0} duplicate proxy line{1}", duplicateCount, duplicateCount === 1 ? "" : "s"));
       }
-    } catch (e) { toast.err(String(e)); }
+    } catch (e) {
+      if (request === previewRequest.current) toast.err(String(e));
+    } finally {
+      if (request === previewRequest.current) setParsing(false);
+    }
   };
 
   const testOne = async (idx: number) => {
     setRows((rs) => rs.map((r, i) => i === idx ? { ...r, status: "testing" } : r));
     const entry = rows[idx]?.entry;
-    if (!entry) return;
+    if (!entry || !previewSession) return;
     try {
-      const snap = await invoke<ProxyTestSnapshot>("proxy_full_test", { entry });
+      const snap = await invoke<ProxyTestSnapshot>("proxy_preview_test", { session: previewSession, id: entry.id });
       const failure = proxyTestFailureReason(snap);
       setRows((rs) => rs.map((r, i) =>
         i === idx
@@ -3534,7 +3587,6 @@ function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
               udp_ms: snap.udp_ms,
               country: snap.country_code || r.country,
               error: failure ?? undefined,
-              entry: { ...r.entry, country: snap.country_code || r.entry.country },
             }
           : r,
       ));
@@ -3544,11 +3596,12 @@ function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
   };
 
   const testAll = async () => {
-    if (rows.length === 0) return;
+    if (rows.length === 0 || !previewSession) return;
     setBusy(true);
     setRows((current) => current.map((row) => ({ ...row, status: "testing", error: undefined })));
     try {
-      await testProxiesIncrementally(rows.map((row) => row.entry), (result) => {
+      await testProxiesIncrementally(rows.map((row) => row.entry), (entry) =>
+        invoke<ProxyTestSnapshot>("proxy_preview_test", { session: previewSession, id: entry.id }), (result) => {
         setRows((current) => current.map((row, index) => {
           if (index !== result.index) return row;
           const snap = result.snapshot;
@@ -3567,7 +3620,6 @@ function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
             udp_ms: snap.udp_ms,
             country: snap.country_code || row.country,
             error: failure ?? result.error ?? undefined,
-            entry: { ...row.entry, country: snap.country_code || row.entry.country },
           };
         }));
       });
@@ -3582,9 +3634,10 @@ function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
 
   const saveSelected = async () => {
     const entries = rows.filter((r) => r.selected).map((r) => r.entry);
-    if (entries.length === 0) { toast.err(tr("Nothing selected")); return; }
+    if (entries.length === 0 || !previewSession) { toast.err(tr("Nothing selected")); return; }
+    setBusy(true);
     try {
-      const n = await invoke<number>("proxy_bulk_save", { entries });
+      const n = await invoke<number>("proxy_bulk_save", { entries, session: previewSession });
       const skippedOnSave = entries.length - n;
       if (skippedOnSave > 0) {
         toast.info(tr("Imported {0}; skipped {1} duplicate{2}", n, skippedOnSave, skippedOnSave === 1 ? "" : "s"));
@@ -3593,6 +3646,7 @@ function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
       }
       onClose();
     } catch (e) { toast.err(String(e)); }
+    finally { setBusy(false); }
   };
 
   const allSel = rows.length > 0 && rows.every((r) => r.selected);
@@ -3745,9 +3799,9 @@ host:8080               # no auth
         <footer className="dialog-foot">
           <button className="btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
           {rows.length === 0 ? (
-            <button className="btn-primary" onClick={parse}>{tr("Parse →")}</button>
+            <button className="btn-primary" onClick={parse} disabled={parsing}>{tr("Parse →")}</button>
           ) : (
-            <button className="btn-primary" onClick={saveSelected}>
+            <button className="btn-primary" onClick={saveSelected} disabled={busy || rows.some((row) => row.status === "testing")}>
               <Download /> {tr("Import")} {selCount}
             </button>
           )}
@@ -4584,7 +4638,7 @@ function SettingsView({ workspaceBackup }: { workspaceBackup: ReturnType<typeof 
         <WorkspaceBackup {...workspaceBackup} />
         <div className="card settings-card">
           <h3>{tr("Proxy geo checker")}</h3>
-          <p className="muted">{tr("Preferred free public IP-geo service for manual and scheduled proxy tests. If it times out, returns HTTP 429, or sends invalid JSON, ShardX automatically tries the next provider.")}</p>
+          <p className="muted">{tr("Preferred public IP geolocation provider. If it fails or responds slowly, other providers are queried within the same five-second budget.")}</p>
           <label>
             <span className="lbl">{tr("Preferred provider")}</span>
             <select value={s.geo_checker ?? "ipwho.is"} onChange={(e) => setS({ ...s, geo_checker: e.target.value })}>

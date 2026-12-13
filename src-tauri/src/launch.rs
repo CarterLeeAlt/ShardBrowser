@@ -91,7 +91,6 @@ pub async fn launch_profile(
     // Reusing it for auto fields and WebRTC avoids contradictory provider
     // answers within the same browser start.
     let mut warnings = Vec::<String>::new();
-    let mut preflight_geo_exhausted = false;
     let mut proxy_udp_ok = false;
     let session_geo = if let Some(bound_proxy) = bound_proxy.as_ref() {
         let webrtc = stored
@@ -122,8 +121,26 @@ pub async fn launch_profile(
                 );
                 eprintln!("[launcher] profile {profile_id}: {warning}");
                 warnings.push(warning);
-                preflight_geo_exhausted = true;
-                None
+                let require_timezone = stored
+                    .config
+                    .get("timezone")
+                    .and_then(|value| value.as_str())
+                    == Some("auto");
+                proxy::launch_geo_fallback(bound_proxy, require_timezone).map(|snapshot| {
+                    warnings.push("Using the last measured exit information for the current proxy configuration.".into());
+                    proxy::GeoInfo {
+                        ip: snapshot.ip,
+                        country: snapshot.country,
+                        country_code: snapshot.country_code,
+                        region: snapshot.region,
+                        city: snapshot.city,
+                        isp: snapshot.isp,
+                        timezone: snapshot.timezone,
+                        latitude: snapshot.latitude,
+                        longitude: snapshot.longitude,
+                        provider: "cached-snapshot".into(),
+                    }
+                })
             }
         }
     } else {
@@ -144,8 +161,6 @@ pub async fn launch_profile(
             &mut raw,
             bound_proxy.as_ref(),
             session_geo.as_ref(),
-            preflight_geo_exhausted,
-            &mut warnings,
         ))
         .await?;
     // ShardX Browser renders `name` as the blue label in its chrome. Override
@@ -244,22 +259,10 @@ pub async fn launch_profile(
         .get("webrtc")
         .and_then(|v| v.as_str())
         .unwrap_or("block");
-    // A failed probe is persisted too, so the webrtc public-ip fallback must
-    // skip empty entries instead of blindly trusting the last record.
-    let latest = bound_proxy
+    let proxy_public_ip = session_geo
         .as_ref()
-        .and_then(|p| proxy::latest_successful_test(&p.id));
-    // Use the same live identity that drove timezone/language/geolocation.
-    let proxy_public_ip: Option<String> = session_geo
-        .as_ref()
-        .map(|geo| geo.ip.clone())
-        .filter(|ip| !ip.is_empty())
-        .or_else(|| {
-            latest
-                .as_ref()
-                .map(|s| s.ip.clone())
-                .filter(|ip| !ip.is_empty())
-        });
+        .map(|geo| geo.ip.as_str())
+        .filter(|ip| !ip.is_empty());
     match webrtc_mode {
         "block" => {
             launch_args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
@@ -269,7 +272,7 @@ pub async fn launch_profile(
         "tcp_only" => {
             launch_args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
             launch_args.push("--shardx-webrtc-policy=tcp_only".into());
-            if let Some(ip) = proxy_public_ip.as_deref() {
+            if let Some(ip) = proxy_public_ip {
                 launch_args.push(format!("--shardx-webrtc-public-ip={ip}").into());
             }
             eprintln!("[launcher] WebRTC: TCP-only (servers stripped, mDNS host only, UDP off)");
@@ -284,7 +287,7 @@ pub async fn launch_profile(
                 launch_args
                     .push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
                 launch_args.push("--shardx-webrtc-policy=tcp_only".into());
-                if let Some(ip) = proxy_public_ip.as_deref() {
+                if let Some(ip) = proxy_public_ip {
                     launch_args.push(format!("--shardx-webrtc-public-ip={ip}").into());
                 }
                 eprintln!("[launcher] WebRTC auto -> TCP-only (no proxied UDP available)");
@@ -436,8 +439,6 @@ async fn resolve_auto_fields(
     cfg: &mut serde_json::Map<String, serde_json::Value>,
     proxy_opt: Option<&proxy::ProxyEntry>,
     preflight_geo: Option<&proxy::GeoInfo>,
-    preflight_geo_exhausted: bool,
-    warnings: &mut Vec<String>,
 ) -> Result<()> {
     let want_tz_auto = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
     let want_lang_auto = cfg
@@ -466,157 +467,24 @@ async fn resolve_auto_fields(
             .unwrap_or_else(|| "(direct)".into()),
     );
 
-    // Auto timezone is strict about sourcing: every launch must obtain a
-    // fresh result through the bound proxy (or directly when no proxy is
-    // bound), degrading only to the proxy's own last tested snapshot when
-    // every live provider attempt failed. No country tag or launcher-host
-    // timezone is ever allowed.
-    let (geo, source): (Option<proxy::GeoInfo>, String) = if want_tz_auto {
-        let route = proxy_opt
-            .map(|p| format!("proxy {}:{}", p.host, p.port))
-            .unwrap_or_else(|| "the direct network connection".to_string());
-        let live = match preflight_geo {
-            Some(geo) => Ok(geo.clone()),
-            // Preflight already used the live lookup budget on this route;
-            // use the cached snapshot without repeating that wait.
-            None if preflight_geo_exhausted => Err(anyhow::anyhow!(
-                "geo lookup already failed during launch preflight"
-            )),
-            None => proxy::geo_check_via(proxy_opt, None).await,
-        };
-        let live = match live {
-            Ok(live) => live,
-            Err(live_error) => {
-                // The live lookup failed. Degrade to the proxy's last successful test
-                // snapshot so a provider outage surfaces as a stale-timezone
-                // warning instead of blocking the launch; a dead exit path
-                // never gets this far (the preflight liveness probe cancels
-                // it). Without any snapshot there is nothing trustworthy to
-                // fill the timezone from, so the launch still cancels.
-                let snapshot = proxy_opt
-                    .and_then(|p| proxy::latest_successful_test(&p.id))
-                    .filter(|snap| !snap.ip.trim().is_empty() && !snap.timezone.trim().is_empty());
-                let Some(snap) = snapshot else {
-                    anyhow::bail!(
-                        "automatic timezone detection failed through {route} and the proxy has no cached test snapshot; browser launch cancelled ({live_error:#})"
-                    );
-                };
-                let warning = format!(
-                    "live timezone detection failed through {route}; using the proxy's last tested timezone {} (live lookup error: {live_error:#})",
-                    snap.timezone
-                );
-                eprintln!("[launcher] {warning}");
-                warnings.push(warning);
-                proxy::GeoInfo {
-                    ip: snap.ip,
-                    country: snap.country,
-                    country_code: snap.country_code,
-                    region: snap.region,
-                    city: snap.city,
-                    isp: snap.isp,
-                    timezone: snap.timezone,
-                    latitude: snap.latitude,
-                    longitude: snap.longitude,
-                    provider: "cached-snapshot".into(),
-                }
-            }
-        };
-
-        if live.ip.trim().is_empty() {
-            anyhow::bail!(
-                "automatic timezone detection returned no public IP through {route}; browser launch cancelled"
-            );
-        }
-        if live.timezone.trim().is_empty() {
-            anyhow::bail!(
-                "automatic timezone detection returned no IANA timezone for exit IP {} through {route}; browser launch cancelled",
-                live.ip
-            );
-        }
-
-        let source = if proxy_opt.is_some() {
-            format!("proxy-live:{}", live.provider)
-        } else {
-            format!("direct-live:{}", live.provider)
-        };
-        (Some(live), source)
-    } else {
-        // Preserve the existing fallback behaviour for language/geolocation-only
-        // Auto fields. The live-first rule above applies to Auto timezone.
-        let mut source = String::new();
-        let geo = match proxy_opt {
-            Some(_) if preflight_geo.is_some() => {
-                source = "proxy-live-preflight".into();
-                preflight_geo.cloned()
-            }
-            Some(p) => match if preflight_geo_exhausted {
-                Err(anyhow::anyhow!(
-                    "geo lookup already failed during launch preflight"
-                ))
-            } else {
-                proxy::geo_check_via(Some(p), None).await
-            } {
-                Ok(g) => {
-                    source = "proxy-live".into();
-                    Some(g)
-                }
-                Err(e) => {
-                    eprintln!("[launcher] proxy geo failed: {e} — falling back to cached snapshot");
-                    if let Some(snap) = proxy::latest_test(&p.id) {
-                        if !snap.country_code.is_empty() || !snap.timezone.is_empty() {
-                            source = "cached-snapshot".into();
-                            Some(proxy::GeoInfo {
-                                ip: snap.ip,
-                                country: snap.country,
-                                country_code: snap.country_code,
-                                region: snap.region,
-                                city: snap.city,
-                                isp: snap.isp,
-                                timezone: snap.timezone,
-                                latitude: snap.latitude,
-                                longitude: snap.longitude,
-                                provider: snap.provider,
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                    .or_else(|| {
-                        if !p.country.is_empty() {
-                            source = "country-tag".into();
-                            Some(proxy::GeoInfo {
-                                ip: String::new(),
-                                country: String::new(),
-                                country_code: p.country.clone(),
-                                region: String::new(),
-                                city: String::new(),
-                                isp: String::new(),
-                                timezone: String::new(),
-                                latitude: 0.0,
-                                longitude: 0.0,
-                                provider: String::new(),
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                }
-            },
-            None => match proxy::geo_check_via(None, None).await {
-                Ok(g) => {
-                    source = "direct-live".into();
-                    Some(g)
-                }
-                Err(e) => {
-                    eprintln!("[launcher] direct geo failed: {e} — falling back to host TZ/locale");
-                    None
-                }
-            },
-        };
-        (geo, source)
+    let geo = match proxy_opt {
+        Some(_) => preflight_geo.cloned(),
+        None => proxy::geo_check_via(None, None)
+            .await
+            .inspect_err(|error| eprintln!("[launcher] direct geo failed: {error}"))
+            .ok(),
     };
+    if want_tz_auto
+        && geo
+            .as_ref()
+            .is_none_or(|geo| geo.ip.trim().is_empty() || geo.timezone.trim().is_empty())
+    {
+        let route = proxy_opt
+            .map(|proxy| format!("proxy {}:{}", proxy.host, proxy.port))
+            .unwrap_or_else(|| "the direct network connection".into());
+        anyhow::bail!("automatic timezone detection found no usable exit IP and timezone through {route}; browser launch cancelled");
+    }
+    let source = geo.as_ref().map_or("host", |geo| geo.provider.as_str());
 
     let host_warn = || {
         if proxy_opt.is_some() {

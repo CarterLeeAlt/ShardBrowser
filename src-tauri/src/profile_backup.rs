@@ -80,6 +80,8 @@ pub(crate) struct ProfileBackupSummary {
     profile_count: usize,
     file_count: usize,
     data_bytes: u64,
+    #[serde(skip)]
+    pub(crate) restored_proxy_ids: HashSet<String>,
 }
 
 pub(crate) struct SourceEntry {
@@ -596,6 +598,7 @@ pub(crate) fn export(
         profile_count: pending.len(),
         file_count: pending.iter().map(|item| item.file_count).sum(),
         data_bytes: pending.iter().map(|item| item.data_bytes).sum(),
+        restored_proxy_ids: HashSet::new(),
     })
 }
 
@@ -1124,6 +1127,7 @@ pub(crate) fn import(paths: Vec<String>) -> std::result::Result<ProfileBackupSum
     }
 
     let mut imported = Vec::with_capacity(prepared.len());
+    let mut restored_proxies = HashSet::new();
     let mut installed_extensions = Vec::new();
     let bound_proxies = prepared
         .iter()
@@ -1155,6 +1159,7 @@ pub(crate) fn import(paths: Vec<String>) -> std::result::Result<ProfileBackupSum
                 item.profile.meta.gpu_preset_id = fingerprint_id;
                 item.profile.meta.proxy_id = restored_proxy_id.clone();
                 if let Some(proxy_id) = restored_proxy_id.as_ref() {
+                    restored_proxies.insert(proxy_id.clone());
                     if let Some(identity) = item.profile.meta.session_network_identity.as_mut() {
                         identity.proxy_id = proxy_id.clone();
                     }
@@ -1204,10 +1209,14 @@ pub(crate) fn import(paths: Vec<String>) -> std::result::Result<ProfileBackupSum
         let _ = fs::remove_dir_all(&item.stage_root);
     }
     crate::notify_store_changed("profiles");
+    if !restored_proxies.is_empty() {
+        crate::notify_store_changed("proxies");
+    }
     Ok(ProfileBackupSummary {
         profile_count: prepared.len(),
         file_count: prepared.iter().map(|item| item.file_count).sum(),
         data_bytes: prepared.iter().map(|item| item.data_bytes).sum(),
+        restored_proxy_ids: restored_proxies,
     })
 }
 
@@ -1386,7 +1395,7 @@ mod tests {
             &preview.confirmation,
         );
         fs::remove_file(workspace_path).unwrap();
-        assert_eq!(restored.unwrap(), summary);
+        assert_eq!(restored.unwrap().0, summary);
         let (mut child, endpoint) = start(&profile::user_data_dir(&source.meta.id).unwrap()).await;
         let reopened = command(&endpoint, "Storage.getCookies", json!({})).await;
         let cookies = reopened["cookies"].as_array().unwrap();

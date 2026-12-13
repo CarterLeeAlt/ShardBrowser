@@ -67,7 +67,7 @@ MCP_HTTP_PORT=40326 SHARDX_API=http://127.0.0.1:30325 SHARDX_TOKEN=… node inde
 - `new_fingerprint(platform?)`
 - `start_profile(id, headless?)` → 返回 CDP endpoint，
   `stop_profile(id)`, `list_running`
-- `list_proxies`, `add_proxy`, `delete_proxy`
+- `list_proxies` 返回代理配置及当前连接的 `latest_test`，尚无结果时为 `null`。`add_proxy` 和 `delete_proxy` 管理代理。
 - `list_fingerprints`, `list_folders`, `rename_folder`, `delete_folder`
 - `export_cookies`, `import_cookies`
 - `list_extensions`, `import_extension(path)`, `delete_extension(id)`

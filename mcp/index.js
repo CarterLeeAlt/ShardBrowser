@@ -284,7 +284,7 @@ server.tool(
     ),
 );
 
-server.tool("list_proxies", "List stored proxies (no credentials).", {}, async () =>
+server.tool("list_proxies", "List stored proxies with the latest test snapshot for each current connection. Credentials are omitted.", {}, async () =>
   text(await api("/proxies")),
 );
 

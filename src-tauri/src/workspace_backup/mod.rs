@@ -631,10 +631,6 @@ fn empty_workspace(root: &Path) -> Result<()> {
             "display-order.json",
             "Restore requires an empty workspace (saved order already exists)",
         ),
-        (
-            "proxies-history.json",
-            "Restore requires an empty workspace (proxy history already exists)",
-        ),
     ] {
         let path = root.join(name);
         ensure!(
@@ -728,7 +724,11 @@ pub(crate) fn inspect(path: PathBuf) -> Result<RestorePreview> {
     RestorePreview::build(summary, extension_references, &root, &stage)
 }
 
-pub(crate) fn restore(path: PathBuf, id: uuid::Uuid, confirmation: &str) -> Result<Summary> {
+pub(crate) fn restore(
+    path: PathBuf,
+    id: uuid::Uuid,
+    confirmation: &str,
+) -> Result<(Summary, HashSet<String>)> {
     let _activity = operations::activity();
     let root = store::config_root()?;
     {
@@ -752,6 +752,12 @@ pub(crate) fn restore(path: PathBuf, id: uuid::Uuid, confirmation: &str) -> Resu
         preview.confirmation == confirmation,
         "The restore preview changed after confirmation; select the backup again"
     );
+    let staged_proxies = stage.join("proxies.json");
+    let restored_proxy_ids = if staged_proxies.exists() {
+        proxy::renew_restored_connections(&staged_proxies)?
+    } else {
+        HashSet::new()
+    };
     preview.remove_unavailable_extension_selections(&stage)?;
     let mut moves = preview.extension_moves(&root, &stage);
     let installed_extensions = !moves.is_empty();
@@ -786,7 +792,7 @@ pub(crate) fn restore(path: PathBuf, id: uuid::Uuid, confirmation: &str) -> Resu
     if installed_extensions {
         crate::notify_store_changed("extensions");
     }
-    Ok(preview.summary)
+    Ok((preview.summary, restored_proxy_ids))
 }
 
 #[cfg(test)]
@@ -911,7 +917,11 @@ pub(crate) mod tests {
         assert!(paths.iter().all(|path| !path.starts_with("fingerprints")
             && !path.starts_with("extensions/abcdefghijklmnopabcdefghijklmnop")
             && !path.starts_with("user-data/workspace-profile/Default/Extensions")));
+        let prior_proxies = proxy::list().unwrap();
         move_live_to_fixture(&test.root);
+        for name in ["proxies-history.json", "proxies-history.json.bak"] {
+            fs::write(test.root.join(name), br#"{"by_proxy":{}}"#).unwrap();
+        }
         let trash = test.root.join("trash/retained-entry");
         fs::create_dir_all(&trash).unwrap();
         fs::write(trash.join("profile.json"), b"retained").unwrap();
@@ -921,10 +931,16 @@ pub(crate) mod tests {
         assert_eq!(details["extensions"][0]["action"], "install");
         assert_eq!(details["extensions"][0]["profiles"][0]["name"], "Workspace");
         assert!(!test.root.join("profiles").exists());
+        let (restored_summary, restored_proxy_ids) =
+            restore(path, summary.id, &preview.confirmation).unwrap();
+        assert_eq!(restored_summary, summary);
         assert_eq!(
-            restore(path, summary.id, &preview.confirmation).unwrap(),
-            summary
+            restored_proxy_ids,
+            prior_proxies.iter().map(|proxy| proxy.id.clone()).collect()
         );
+        assert!(proxy::list().unwrap().iter().all(|restored| prior_proxies
+            .iter()
+            .all(|prior| prior.connection_version != restored.connection_version)));
         let restored = profile::load_raw("workspace-profile").unwrap();
         assert_eq!(restored.meta.folder, "Work");
         assert_eq!(restored.config, source.config);

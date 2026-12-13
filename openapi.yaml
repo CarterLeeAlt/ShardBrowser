@@ -755,7 +755,7 @@ paths:
     get:
       tags: [Proxies]
       summary: List stored proxies
-      description: Proxies saved in the launcher store. **Credentials (username/password) are never returned.**
+      description: Proxies saved in the launcher store with the latest test for each current connection. **Credentials (username/password) are never returned.**
       responses:
         "200":
           description: Proxy summaries.
@@ -763,7 +763,7 @@ paths:
             application/json:
               schema:
                 type: array
-                items: { $ref: "#/components/schemas/ProxySummary" }
+                items: { $ref: "#/components/schemas/ProxyCatalogEntry" }
         "401": { $ref: "#/components/responses/Unauthorized" }
     post:
       tags: [Proxies]
@@ -1167,6 +1167,34 @@ components:
         credentials_unavailable: { type: boolean, description: True when credentials were protected by another Windows user and must be re-entered before test or launch. }
         country: { type: string, description: Informational tag (e.g. "US"). }
         notes: { type: string }
+
+    ProxyCatalogEntry:
+      allOf:
+        - $ref: "#/components/schemas/ProxySummary"
+        - type: object
+          required: [latest_test]
+          properties:
+            latest_test:
+              type: object
+              nullable: true
+              description: Latest measurement for the current connection. Null while awaiting the first test.
+              properties:
+                first_seen: { type: string }
+                last_seen: { type: string, description: Unix seconds prefixed with an at sign. }
+                ip: { type: string, description: Observed exit IP. An empty string indicates lookup failure. }
+                country_code: { type: string }
+                country: { type: string }
+                region: { type: string }
+                city: { type: string }
+                isp: { type: string }
+                timezone: { type: string }
+                latitude: { type: number }
+                longitude: { type: number }
+                tcp_ms: { type: integer, nullable: true }
+                tcp_error: { type: string, nullable: true }
+                udp_ms: { type: integer, nullable: true }
+                udp_error: { type: string, nullable: true, description: UDP is tested only for SOCKS5. }
+                provider: { type: string }
 
     Cookie:
       type: object

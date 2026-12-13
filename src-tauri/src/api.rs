@@ -756,6 +756,7 @@ async fn add_proxy(Json(body): Json<AddProxyReq>) -> ApiResult {
             _ => crate::proxy::ProxyKind::Socks5,
         };
         crate::proxy::ProxyEntry {
+            connection_version: uuid::Uuid::nil(),
             id: String::new(),
             name: String::new(),
             kind,
@@ -803,27 +804,9 @@ async fn delete_proxy(Path(id): Path<String>) -> ApiResult {
 }
 
 async fn list_proxies() -> ApiResult {
-    let list =
-        crate::proxy::list().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // Credentials never exposed over API.
-    let out: Vec<Value> = list
-        .into_iter()
-        .map(|p| {
-            let metadata = crate::proxy::metadata(&p);
-            json!({
-                "id": metadata.id,
-                "name": metadata.name,
-                "kind": metadata.kind,
-                "host": metadata.host,
-                "port": metadata.port,
-                "credentials_configured": metadata.credentials_configured,
-                "credentials_unavailable": metadata.credentials_unavailable,
-                "country": metadata.country,
-                "notes": metadata.notes,
-            })
-        })
-        .collect();
-    Ok(Json(json!(out)))
+    let catalog = crate::proxy::catalog()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(catalog)))
 }
 
 async fn list_folders() -> ApiResult {
