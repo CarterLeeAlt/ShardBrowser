@@ -1383,7 +1383,7 @@ async fn workspace_backup_restore(
     path: std::path::PathBuf,
     id: uuid::Uuid,
     confirmation: String,
-) -> Result<workspace_backup::Summary, String> {
+) -> Result<workspace_backup::RestoreResult, String> {
     let (summary, restored_proxy_ids) =
         tokio::task::spawn_blocking(move || workspace_backup::restore(path, id, &confirmation))
             .await

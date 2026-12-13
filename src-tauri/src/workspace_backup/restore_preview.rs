@@ -1,9 +1,9 @@
-use super::{directory_exists, metadata_file, Summary};
-use crate::{extension_sync, extensions, profile, profile_backup};
+use super::{directory_exists, metadata_file, ArchiveContents, Summary};
+use crate::{extension_sync, extensions, portable_login, profile, profile_backup};
 use anyhow::Result;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::{fs, io, path::Path};
 
 #[derive(Clone, Serialize)]
@@ -45,27 +45,56 @@ struct ExtensionChoice {
 }
 
 #[derive(Serialize)]
+pub(super) struct LoginWarning {
+    #[serde(flatten)]
+    profile: ProfileReference,
+    reason: String,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RestorePreview {
     #[serde(flatten)]
     pub summary: Summary,
+    pub(super) login_warnings: Vec<LoginWarning>,
     extensions: Vec<ExtensionChoice>,
     pub confirmation: String,
 }
 
 impl RestorePreview {
-    pub(super) fn build(
-        summary: Summary,
-        references: BTreeMap<String, Vec<ProfileReference>>,
-        root: &Path,
-        stage: &Path,
-    ) -> Result<Self> {
+    pub(super) fn build(contents: ArchiveContents, root: &Path, stage: &Path) -> Result<Self> {
+        let ArchiveContents {
+            summary,
+            extension_references,
+            profiles,
+            login_files,
+        } = contents;
+        let check_login = portable_login::backup_launch_check(root);
+        let user_data = stage.join("user-data");
+        let mut login_warnings = profiles
+            .into_values()
+            .filter_map(|(profile, _)| {
+                let reason = match &check_login {
+                    Ok(check) => check(
+                        &user_data.join(&profile.id),
+                        login_files.contains(&profile.id),
+                    )
+                    .err()?
+                    .to_string(),
+                    Err(error) => error.to_string(),
+                };
+                Some(LoginWarning { profile, reason })
+            })
+            .collect::<Vec<_>>();
+        login_warnings.sort_by(|left, right| {
+            (&left.profile.name, &left.profile.id).cmp(&(&right.profile.name, &right.profile.id))
+        });
         let library = root.join("extensions");
-        if !references.is_empty() {
+        if !extension_references.is_empty() {
             directory_exists(&library)?;
         }
-        let mut extensions = Vec::with_capacity(references.len());
-        for (id, mut profiles) in references {
+        let mut extensions = Vec::with_capacity(extension_references.len());
+        for (id, mut profiles) in extension_references {
             profiles.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
             let (entry, action) = match read_package(&id, &library.join(&id))? {
                 Package::Valid(entry) => {
@@ -104,10 +133,15 @@ impl RestorePreview {
         }
         let confirmation = format!(
             "{:x}",
-            Sha256::digest(serde_json::to_vec(&(&summary, &extensions))?)
+            Sha256::digest(serde_json::to_vec(&(
+                &summary,
+                &extensions,
+                &login_warnings
+            ))?)
         );
         Ok(Self {
             summary,
+            login_warnings,
             extensions,
             confirmation,
         })

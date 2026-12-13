@@ -19,6 +19,12 @@ const INVALID_PASSWORD: &str = "The recovery password is incorrect or the recove
 const KEY_MISMATCH: &str = "The recovery data does not match this browser's encryption key";
 const KEY_UNAVAILABLE: &str = "This Windows account cannot read the browser's encryption key";
 const KEY_MISSING: &str = "Browser login data exists but its encryption key is missing";
+const LOGIN_DATA_FILES: &[&str] = &[
+    "Cookies",
+    "Network/Cookies",
+    "Login Data",
+    "Login Data For Account",
+];
 
 type Secret = Zeroizing<[u8; 32]>;
 
@@ -178,18 +184,63 @@ fn has_login_data(data: &Path) -> Result<bool> {
         if !directory.file_type()?.is_dir() {
             continue;
         }
-        for file in [
-            "Cookies",
-            "Network/Cookies",
-            "Login Data",
-            "Login Data For Account",
-        ] {
+        for file in LOGIN_DATA_FILES {
             if directory.path().join(file).try_exists()? {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+pub(crate) fn is_login_data_file(parts: &[&str]) -> bool {
+    let [_, relative @ ..] = parts else {
+        return false;
+    };
+    matches!(relative.len(), 1 | 2)
+        && LOGIN_DATA_FILES.iter().any(|file| {
+            let mut expected = file.split('/');
+            relative.iter().all(|part| {
+                expected
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(part))
+            }) && expected.next().is_none()
+        })
+}
+
+fn check_login_without_recovery(
+    inspection: Result<Option<cookies::LoginKey>>,
+    protection_enabled: bool,
+    has_login_data: impl FnOnce() -> Result<bool>,
+) -> Result<Option<cookies::LoginKey>> {
+    let key = if protection_enabled {
+        inspection?
+    } else {
+        inspection.unwrap_or(None)
+    };
+    if let Some(existing) = &key {
+        ensure!(
+            existing.current.is_some(),
+            crate::errors::conflict(KEY_UNAVAILABLE)
+        );
+    } else if protection_enabled {
+        ensure!(!has_login_data()?, KEY_MISSING);
+    }
+    Ok(key)
+}
+
+pub(crate) fn backup_launch_check(root: &Path) -> Result<impl Fn(&Path, bool) -> Result<()>> {
+    let vault = Vault::read(root)?;
+    if let Some(vault) = &vault {
+        vault.local_secret()?;
+    }
+    let protection_enabled = vault.is_some();
+    Ok(move |data: &Path, has_login_data: bool| {
+        check_login_without_recovery(cookies::inspect_login_key(data), protection_enabled, || {
+            Ok(has_login_data)
+        })
+        .map(drop)
+    })
 }
 
 struct KeyUpdate {
@@ -207,7 +258,12 @@ fn prepare_browser(
     initialize: bool,
 ) -> Result<Option<KeyUpdate>> {
     let recovered: Option<ProfileKey> = read_optional(&data.join(PROFILE_KEY_FILE))?;
-    let existing = cookies::inspect_login_key(data)?;
+    let inspection = cookies::inspect_login_key(data);
+    let existing = if recovered.is_none() {
+        check_login_without_recovery(inspection, true, || has_login_data(data))?
+    } else {
+        inspection?
+    };
     let (key, local_state, fingerprint) = if let Some(existing) = existing {
         let previous = recovered
             .as_ref()
@@ -243,7 +299,6 @@ fn prepare_browser(
         }
     } else {
         ensure!(recovered.is_none(), KEY_MISMATCH);
-        ensure!(!has_login_data(data)?, KEY_MISSING);
         if !initialize {
             return Ok(None);
         }
@@ -485,12 +540,7 @@ pub(crate) fn prepare_launch(id: &str, temporary: bool) -> Result<()> {
                 "Portable login settings are missing. Use the complete portable directory."
             )
         );
-        if let Ok(Some(key)) = cookies::inspect_login_key(&data) {
-            ensure!(
-                key.current.is_some(),
-                crate::errors::conflict(KEY_UNAVAILABLE)
-            );
-        }
+        check_login_without_recovery(cookies::inspect_login_key(&data), false, || Ok(false))?;
         return Ok(());
     };
     let secret = vault.local_secret()?;

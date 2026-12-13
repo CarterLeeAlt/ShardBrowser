@@ -1,7 +1,10 @@
 mod crypto;
 mod restore_preview;
 
-use crate::{extensions, operations, process, profile, profile_backup as backup, proxy, store};
+use crate::{
+    extensions, operations, portable_login, process, profile, profile_backup as backup, proxy,
+    store,
+};
 use anyhow::{ensure, Context, Result};
 use restore_preview::ProfileReference;
 pub(crate) use restore_preview::RestorePreview;
@@ -25,6 +28,14 @@ pub(crate) struct Summary {
     profiles: usize,
     proxies: usize,
     folders: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestoreResult {
+    #[serde(flatten)]
+    pub summary: Summary,
+    pub blocked_profiles: usize,
 }
 
 struct Scratch(PathBuf);
@@ -444,11 +455,18 @@ struct Staging<'a> {
     include_workspace_data: bool,
 }
 
+struct ArchiveContents {
+    summary: Summary,
+    extension_references: BTreeMap<String, Vec<ProfileReference>>,
+    profiles: HashMap<String, (ProfileReference, Option<String>)>,
+    login_files: HashSet<String>,
+}
+
 fn inspect_archive(
     path: &Path,
     stage: Option<Staging<'_>>,
     expected: Option<uuid::Uuid>,
-) -> Result<(Summary, BTreeMap<String, Vec<ProfileReference>>)> {
+) -> Result<ArchiveContents> {
     ensure!(
         path.is_absolute() && has_extension(path, EXTENSION),
         "Select a .shardx-all-backup file"
@@ -463,6 +481,7 @@ fn inspect_archive(
     let mut seen = HashSet::new();
     let mut profiles = HashMap::new();
     let mut users = HashSet::new();
+    let mut login_files = HashSet::new();
     let mut proxy_ids = HashSet::new();
     let mut extension_references = BTreeMap::<String, Vec<ProfileReference>>::new();
     let mut bytes = 0u64;
@@ -503,18 +522,24 @@ fn inspect_archive(
             bytes <= DATA_LIMIT,
             "Workspace backup exceeds the size limit"
         );
+        // The preview needs extension packages and key metadata, but not browser databases.
         // Authenticate legacy templates and browser-installed extension files without staging them.
         let target = stage
             .filter(|stage| {
                 parts[0] == "extensions"
+                    || matches!(parts.as_slice(), ["user-data", _, file]
+                        if kind.is_file() && file.eq_ignore_ascii_case("Local State"))
                     || (stage.include_workspace_data
                         && !is_browser_extension(&parts)
                         && (TOP_FILES.contains(&name.as_str())
                             || RESTORED_DIRECTORIES.contains(&parts[0])))
             })
             .map(|stage| stage.root.join(&name));
-        if let ["user-data", id, ..] = parts.as_slice() {
+        if let ["user-data", id, rest @ ..] = parts.as_slice() {
             users.insert((*id).to_owned());
+            if stage.is_some() && kind.is_file() && portable_login::is_login_data_file(rest) {
+                login_files.insert((*id).to_owned());
+            }
         }
         if kind.is_dir() {
             ensure!(length == 0, "Invalid workspace archive directory");
@@ -551,7 +576,7 @@ fn inspect_archive(
                             .or_default()
                             .push(reference.clone());
                     }
-                    profiles.insert(stored.meta.id, stored.meta.proxy_id);
+                    profiles.insert(stored.meta.id, (reference, stored.meta.proxy_id));
                 }
                 ["proxies.json"] => {
                     for id in proxy::validate_workspace_proxy_data(&content)? {
@@ -598,10 +623,18 @@ fn inspect_archive(
     );
     ensure!(
         users.iter().all(|id| profiles.contains_key(id))
-            && profiles.values().flatten().all(|id| proxy_ids.contains(id)),
+            && profiles
+                .values()
+                .filter_map(|(_, proxy)| proxy.as_ref())
+                .all(|id| proxy_ids.contains(id)),
         "Workspace contains unresolved browser data or proxy bindings"
     );
-    Ok((summary, extension_references))
+    Ok(ArchiveContents {
+        summary,
+        extension_references,
+        profiles,
+        login_files,
+    })
 }
 
 fn empty_workspace(root: &Path) -> Result<()> {
@@ -717,18 +750,18 @@ pub(crate) fn inspect(path: PathBuf) -> Result<RestorePreview> {
         root: &stage,
         include_workspace_data: false,
     };
-    let (summary, extension_references) = inspect_archive(&path, Some(staging), None)?;
+    let contents = inspect_archive(&path, Some(staging), None)?;
     let _guard = process::lock_profile_resources()?;
     idle()?;
     empty_workspace(&root)?;
-    RestorePreview::build(summary, extension_references, &root, &stage)
+    RestorePreview::build(contents, &root, &stage)
 }
 
 pub(crate) fn restore(
     path: PathBuf,
     id: uuid::Uuid,
     confirmation: &str,
-) -> Result<(Summary, HashSet<String>)> {
+) -> Result<(RestoreResult, HashSet<String>)> {
     let _activity = operations::activity();
     let root = store::config_root()?;
     {
@@ -743,11 +776,11 @@ pub(crate) fn restore(
         root: &stage,
         include_workspace_data: true,
     };
-    let (summary, extension_references) = inspect_archive(&path, Some(staging), Some(id))?;
+    let contents = inspect_archive(&path, Some(staging), Some(id))?;
     let _guard = process::lock_profile_resources()?;
     idle()?;
     empty_workspace(&root)?;
-    let preview = RestorePreview::build(summary, extension_references, &root, &stage)?;
+    let preview = RestorePreview::build(contents, &root, &stage)?;
     ensure!(
         preview.confirmation == confirmation,
         "The restore preview changed after confirmation; select the backup again"
@@ -792,7 +825,13 @@ pub(crate) fn restore(
     if installed_extensions {
         crate::notify_store_changed("extensions");
     }
-    Ok((preview.summary, restored_proxy_ids))
+    Ok((
+        RestoreResult {
+            blocked_profiles: preview.login_warnings.len(),
+            summary: preview.summary,
+        },
+        restored_proxy_ids,
+    ))
 }
 
 #[cfg(test)]
@@ -877,6 +916,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reports_an_unreadable_browser_key_before_and_after_restore() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let (test, path, _) = fixture();
+        let _file = Scratch(path.clone());
+        let mut blocked = profile::load_raw("workspace-profile").unwrap();
+        blocked
+            .config
+            .insert("notes".into(), json!("keep this note"));
+        profile::save_raw(&mut blocked).unwrap();
+        let blocked_data = test.root.join("user-data/workspace-profile");
+        let protected =
+            crate::protected_data::protect(b"fixture unavailable Chromium key", &[7; 32]).unwrap();
+        let wrapped = [
+            b"DPAPI".as_slice(),
+            &STANDARD.decode(protected.blob).unwrap(),
+        ]
+        .concat();
+        let blocked_state = serde_json::to_vec(&json!({
+            "os_crypt": { "encrypted_key": STANDARD.encode(wrapped) }
+        }))
+        .unwrap();
+        fs::write(blocked_data.join("Local State"), &blocked_state).unwrap();
+
+        let mut readable: profile::StoredProfile = serde_json::from_value(json!({
+            "_meta": { "id": "readable-browser" }, "name": "Readable"
+        }))
+        .unwrap();
+        profile::save_raw(&mut readable).unwrap();
+        let readable_data = profile::user_data_dir("readable-browser").unwrap();
+        crate::cookies::install_os_crypt_key(&readable_data, &[8; 32]).unwrap();
+        let summary = export(path.clone(), Vec::new()).unwrap();
+        move_live_to_fixture(&test.root);
+
+        let preview = inspect(path.clone()).unwrap();
+        let details = serde_json::to_value(&preview).unwrap();
+        assert_eq!(
+            details["loginWarnings"],
+            json!([{
+                "id": "workspace-profile",
+                "name": "Workspace",
+                "reason": "This Windows account cannot read the browser's encryption key"
+            }])
+        );
+        assert!(!test.root.join("user-data").exists());
+
+        let (result, _) = restore(path, summary.id, &preview.confirmation).unwrap();
+        assert_eq!(result.summary.profiles, 2);
+        assert_eq!(result.blocked_profiles, 1);
+        assert_eq!(
+            profile::load_raw("workspace-profile").unwrap().config["notes"],
+            "keep this note"
+        );
+        assert_eq!(
+            fs::read(blocked_data.join("Local State")).unwrap(),
+            blocked_state
+        );
+        assert_eq!(
+            portable_login::prepare_launch("workspace-profile", false)
+                .unwrap_err()
+                .to_string(),
+            details["loginWarnings"][0]["reason"].as_str().unwrap()
+        );
+        portable_login::prepare_launch("readable-browser", false).unwrap();
+    }
+
+    #[test]
     fn restores_ids_order_credentials_and_login_files_without_caches() {
         let (test, path, extension_id) = fixture();
         let _file = Scratch(path.clone());
@@ -928,12 +1034,14 @@ pub(crate) mod tests {
         let preview = inspect(path.clone()).unwrap();
         assert_eq!(preview.summary, summary);
         let details = serde_json::to_value(&preview).unwrap();
+        assert_eq!(details["loginWarnings"], json!([]));
         assert_eq!(details["extensions"][0]["action"], "install");
         assert_eq!(details["extensions"][0]["profiles"][0]["name"], "Workspace");
         assert!(!test.root.join("profiles").exists());
         let (restored_summary, restored_proxy_ids) =
             restore(path, summary.id, &preview.confirmation).unwrap();
-        assert_eq!(restored_summary, summary);
+        assert_eq!(restored_summary.summary, summary);
+        assert_eq!(restored_summary.blocked_profiles, 0);
         assert_eq!(
             restored_proxy_ids,
             prior_proxies.iter().map(|proxy| proxy.id.clone()).collect()

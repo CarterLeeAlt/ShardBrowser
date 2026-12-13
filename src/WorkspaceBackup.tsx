@@ -44,7 +44,9 @@ type ExtensionChoice = { id: string; name: string; profiles: { id: string; name:
 type RestorePreview = Summary & {
   confirmation: string;
   extensions: ExtensionChoice[];
+  loginWarnings: { id: string; name: string; reason: string }[];
 };
+type RestoreResult = Summary & { blockedProfiles: number };
 
 export function useWorkspaceBackup(confirm: (preview: RestorePreview) => Promise<boolean>) {
   const running = useRef(false);
@@ -73,14 +75,17 @@ export function useWorkspaceBackup(confirm: (preview: RestorePreview) => Promise
         if (!await confirm(preview)) return;
         if (readWorkspaceFolders().length) throw new Error(tr("Restore requires an empty workspace (custom folders already exist)"));
         setStatus("restore");
-        const restored = await invoke<Summary>("workspace_backup_restore", { path, id: preview.id, confirmation: preview.confirmation });
+        const restored = await invoke<RestoreResult>("workspace_backup_restore", { path, id: preview.id, confirmation: preview.confirmation });
+        const summary = restored.blockedProfiles > 0
+          ? tr("Restored {0} browser profiles and {1} proxies. {2} profiles cannot start until browser data can be unlocked.", restored.profiles, restored.proxies, restored.blockedProfiles)
+          : tr("Restored {0} browser profiles and {1} proxies.", restored.profiles, restored.proxies);
         try {
           writeWorkspaceFolders(restored.folders);
         } catch {
-          setResult({ error: true, message: tr("Browser profiles and proxies were restored, but custom folders could not be saved.") });
+          setResult({ error: true, message: `${summary} ${tr("Custom folders could not be saved.")}` });
           return;
         }
-        setResult({ error: false, message: tr("Restored {0} browser profiles and {1} proxies.", restored.profiles, restored.proxies) });
+        setResult({ error: false, message: summary });
       }
     } catch (error) {
       const detail = tr(error instanceof Error ? error.message : String(error));
@@ -96,6 +101,18 @@ export function useWorkspaceBackup(confirm: (preview: RestorePreview) => Promise
 
 export function WorkspaceRestoreDetails({ preview }: { preview: RestorePreview }) {
   return <div className="workspace-restore-preview">
+    {preview.loginWarnings.length > 0 && <details className="workspace-restore-details" open>
+      <summary>{tr("{0} browser profiles cannot start after restore", preview.loginWarnings.length)}</summary>
+      <p>{tr("You can continue restoring these profiles to keep their notes, proxy bindings and browser data.")}</p>
+      <ul>{preview.loginWarnings.map((profile) => <li key={profile.id}>
+        <strong>{profile.name}</strong> <code>{profile.id}</code>
+        <div className="muted">
+          {tr(profile.reason === "This Windows account cannot read the browser's encryption key"
+            ? "This Windows account cannot decrypt the saved browser data."
+            : profile.reason)}
+        </div>
+      </li>)}</ul>
+    </details>}
     {preview.profiles > 0 && <p>{tr("Restored profiles will use the environment fingerprints saved in the backup.")}</p>}
     <p>{tr("The template library will use the templates already installed on this computer.")}</p>
     {preview.extensions.length > 0 && <details className="workspace-restore-details"

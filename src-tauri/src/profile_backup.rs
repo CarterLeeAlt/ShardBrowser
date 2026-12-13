@@ -1400,7 +1400,7 @@ mod tests {
             &preview.confirmation,
         );
         fs::remove_file(workspace_path).unwrap();
-        assert_eq!(restored.unwrap().0, summary);
+        assert_eq!(restored.unwrap().0.summary, summary);
         let (mut child, endpoint) = start(&profile::user_data_dir(&source.meta.id).unwrap()).await;
         let reopened = command(&endpoint, "Storage.getCookies", json!({})).await;
         let cookies = reopened["cookies"].as_array().unwrap();
