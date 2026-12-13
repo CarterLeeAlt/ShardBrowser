@@ -249,12 +249,13 @@ function confirmModal(opts: {
   details?: ReactNode;
   buttons?: ConfirmButton[];
   danger?: boolean;
+  confirmLabel?: string;
 }): Promise<any> {
   return new Promise((resolve) => {
     const buttons =
       opts.buttons ?? [
         { label: tr("Cancel"), value: false },
-        { label: opts.danger ? tr("Delete") : tr("OK"), value: true, danger: opts.danger, primary: !opts.danger },
+        { label: opts.confirmLabel ?? (opts.danger ? tr("Delete") : tr("OK")), value: true, danger: opts.danger, primary: !opts.danger },
       ];
     confirmSub?.({ title: opts.title, message: opts.message, details: opts.details, buttons, resolve });
   });
@@ -571,7 +572,7 @@ function prepareTitlebarWindowHide(button: HTMLButtonElement) {
 
 export default function App() {
   const storageViewProps = {
-    confirm: async (title: string, message: string) => (await confirmModal({ title, message, danger: true })) === true,
+    confirm: async (title: string, message: string, confirmLabel?: string) => (await confirmModal({ title, message, confirmLabel, danger: true })) === true,
     onSuccess: toast.ok,
     onError: toast.err,
   };
@@ -579,13 +580,11 @@ export default function App() {
   const workspaceBackup = useWorkspaceBackup(async (preview) => {
     setSection("settings");
     return (await confirmModal({
-      title: tr("Restore from backup"),
-      message: tr("Restore {0} browser profiles with their saved fingerprints, {1} proxies and {2} folders?", preview.profiles, preview.proxies, preview.folders.length),
+      title: tr("Restore complete backup"),
+      message: tr("Restore {0} profiles, {1} proxies and {2} folders?", preview.profiles, preview.proxies, preview.folders.length),
       details: <WorkspaceRestoreDetails preview={preview} />,
-      buttons: [
-      { label: tr("Cancel"), value: false },
-      { label: tr("Restore"), value: true, primary: true },
-    ] })) === true;
+      confirmLabel: tr("Restore complete backup"),
+    })) === true;
   });
   useEffect(() => { document.querySelector(".main")?.scrollTo({ top: 0, left: 0 }); }, [section]);
   const [theme, setTheme] = useState<Theme>(
@@ -721,8 +720,8 @@ function Sidebar({
     {
       label: tr("Library"),
       items: [
-        { id: "fingerprints", label: tr("Fingerprints"), svg: <FingerprintPattern size={18} /> },
-        { id: "extensions", label: tr("Extensions"), svg: <Puzzle size={18} /> },
+        { id: "fingerprints", label: tr("Template Library"), svg: <FingerprintPattern size={18} /> },
+        { id: "extensions", label: tr("Extension Library"), svg: <Puzzle size={18} /> },
       ],
     },
     {
@@ -805,7 +804,7 @@ function Sidebar({
             <div className="side-auto-off">{tr("API is not listening")}</div>
           )}
           <button className="side-auto-btn" onClick={downloadMcp} disabled={mcpBusy}>
-            <Icon.Download size={16} /> {mcpBusy ? tr("Downloading…") : tr("Download MCP")}
+            <Icon.Download size={16} /> {mcpBusy ? tr("Downloading…") : tr("Download MCP server")}
           </button>
           <button
             className="side-auto-btn"
@@ -1166,7 +1165,7 @@ function BrowsersView() {
   // Pick up profiles/proxies created via the automation API or MCP live.
   useStoreChanged(reload, ["profiles", "proxies", "trash"]);
   useEffect(() => {
-    invoke<FingerprintEntry[]>("fingerprint_list").then(setFingerprints).catch((e) => toast.err(String(e)));
+    invoke<FingerprintEntry[]>("fingerprint_list").then(setFingerprints).catch((e) => toast.err(tr("Unable to load template library: {0}", tr(String(e)))));
   }, []);
 
   // Scroll the expanded editor into view after expand animation.
@@ -1248,6 +1247,17 @@ function BrowsersView() {
   const selectedHasRunning = [...selected].some((id) => running.has(id));
   const selectedHasStarting = [...selected].some(isStartingProfile);
   const selectedHasActive = !processState || operations.runtime || !!recovery?.incomplete || [...selected].some(id => activeIds.has(id) || operations.profiles.includes(id));
+  const moveToTrashTitle = operations.runtime
+    ? tr("Runtime update in progress. Profile changes will be available when it finishes.")
+    : recovery?.incomplete
+      ? tr("Browser process recovery needs attention")
+      : !processState
+        ? tr("Browser status unavailable")
+        : selectedHasRunning || selectedHasStarting
+          ? tr("Close running or starting browsers before moving the selected profiles to the recycle bin")
+          : selectedHasActive
+            ? tr("Wait for the selected environments' operations to finish")
+            : tr("Move selected profiles to the recycle bin");
 
   const cancelStart = async (id: string) => {
     if (queuedLaunches.current.delete(id)) {
@@ -1311,9 +1321,11 @@ function BrowsersView() {
       toast.err(tr("Stop the browser before deleting this profile"));
       return;
     }
-    if ((await confirmModal({ title: tr("Move to recycle bin"), message: tr("Move this profile and its browser data to the recycle bin? You can restore it within 7 days."), danger: true })) !== true) return;
+    const actionLabel = tr("Move to recycle bin");
+    if ((await confirmModal({ title: actionLabel, message: tr("Move this profile and its browser data to the recycle bin? You can restore it within 7 days."), danger: true, confirmLabel: actionLabel })) !== true) return;
     try {
       await invoke("profile_delete", { id });
+      toast.ok(tr("Moved {0} profiles to the recycle bin", 1));
       setSelected((prev) => {
         const next = new Set(prev);
         next.delete(id);
@@ -1371,12 +1383,12 @@ function BrowsersView() {
       : []),
     { sep: true, label: "", onClick: () => {} },
     {
-      label: tr("Export profile"),
+      label: tr("Export profile backup"),
       onClick: () => exportProfiles([p.id]),
       title: tr("Back up persistent browser data, fingerprint, extensions, and bound proxy; exclude rebuildable caches"),
     },
     { sep: true, label: "", onClick: () => {} },
-    { label: tr("Delete"), onClick: () => remove(p.id), danger: true },
+    { label: tr("Move to recycle bin"), onClick: () => remove(p.id), danger: true },
   ];
 
   const beginRename = (p: ProfileMeta) => {
@@ -1550,7 +1562,8 @@ function BrowsersView() {
       toast.err(tr("Stop the {0} selected active browser{1} first", activeCount, activeCount === 1 ? "" : "s"));
       return;
     }
-    if ((await confirmModal({ title: tr("Move to recycle bin"), message: tr("Move {0} profiles and their browser data to the recycle bin for 7 days?", ids.length), danger: true })) !== true) return;
+    const actionLabel = tr("Move to recycle bin");
+    if ((await confirmModal({ title: actionLabel, message: tr("Move {0} profiles and their browser data to the recycle bin for 7 days?", ids.length), danger: true, confirmLabel: actionLabel })) !== true) return;
     try {
       const count = await invoke<number>("profile_trash_many", { ids });
       setSelected(new Set());
@@ -1678,7 +1691,7 @@ function BrowsersView() {
     >
     <section className="page">
       <PageToolbar title={tr("Browsers")} search={{ value: search, onChange: setSearch }}>
-        <button className="btn-ghost" disabled={backupBusy || operations.runtime} onClick={bulkImport} title={tr("Import one or more .shardx-backup files")}><Icon.Download size={16} /> {tr("Import profile")}</button>
+        <button className="btn-ghost" disabled={backupBusy || operations.runtime} onClick={bulkImport} title={tr("Import one or more .shardx-backup files")}><Icon.Download size={16} /> {tr("Import profile backup")}</button>
         <button className="btn-primary" disabled={saveBusy || operations.runtime || !!recovery?.incomplete} onClick={newProfile}><Plus /> {tr("New profile")}</button>
       </PageToolbar>
 
@@ -1686,7 +1699,7 @@ function BrowsersView() {
         <Metric label={tr("Profiles")} value={String(profiles.length)} accent />
         <Metric label={tr("Running")} value={processState ? String(runningCount) : "—"} running={runningCount > 0} />
         <Metric label={tr("Proxies")} value={String(proxies.length)} />
-        <Metric label={tr("Fingerprints")} value={String(fingerprints.length)} />
+        <Metric label={tr("Templates")} value={String(fingerprints.length)} />
       </dl>
 
         <div className="folder-tabs" ref={folderTabsRef}>
@@ -1727,7 +1740,7 @@ function BrowsersView() {
                <Plus />
             </button>
       </div>
-      {recovery?.incomplete && <div className="operation-banner" role="alert"><div><strong>{tr("Browser recovery needs attention")}</strong><p>{recovery.error}</p></div><button className="btn-ghost" disabled={recovering} onClick={() => void retryRecovery()}>{recovering ? tr("Recovering…") : tr("Retry recovery")}</button></div>}
+      {recovery?.incomplete && <div className="operation-banner" role="alert"><div><strong>{tr("Browser process recovery needs attention")}</strong>{recovery.error && <p>{tr(recovery.error)}</p>}</div><button className="btn-ghost" disabled={recovering} onClick={() => void retryRecovery()}>{recovering ? tr("Recovering browser processes…") : tr("Retry browser process recovery")}</button></div>}
       {(backupBusy || operations.runtime || operations.profiles.length > 0) && <div className="operation-banner" role="status">{operations.runtime ? tr("Runtime update in progress. Profile changes will be available when it finishes.") : tr("Profile backup in progress. Keep the launcher open until it finishes.")}</div>}
       <SelectionBar count={selected.size}>
           <button
@@ -1748,13 +1761,13 @@ function BrowsersView() {
             onClick={bulkExport}
             disabled={selectedHasActive || backupBusy}
             title={selectedHasActive ? tr("Stop selected active browsers before exporting") : tr("Back up selected profiles, excluding rebuildable caches")}
-          ><Icon.Upload size={16} /> {tr("Export")}</button>
+          ><Icon.Upload size={16} /> {tr("Export profile backup")}</button>
           <button
             className="btn-ghost btn-sm"
             onClick={bulkDelete}
             disabled={selectedHasActive}
-            title={selectedHasActive ? tr("Stop selected active browsers before deleting") : tr("Delete selected profiles")}
-          ><Icon.Trash size={16} /> {tr("Delete")}</button>
+            title={moveToTrashTitle}
+          ><Icon.Trash size={16} /> {tr("Move to recycle bin")}</button>
       </SelectionBar>
       {loadError !== null && <ListState kind="error" text={tr("Unable to load browsers: {0}", loadError)} />}
       {folderModal && (() => {
@@ -1947,7 +1960,7 @@ function BrowsersView() {
                   </button>
                   <button className="icon-btn" onClick={() => expand(p.id)} disabled={isActive} title={isActive ? tr("Stop browser before editing") : tr("Edit")}><Icon.Edit size={16} /></button>
                   <button className="icon-btn" onClick={() => cloneProfile(p.id)} disabled={isActive} title={isActive ? tr("Stop browser before cloning") : tr("Clone")}><Icon.Clone size={16} /></button>
-                  <button className="icon-btn danger" onClick={() => remove(p.id)} disabled={isActive} title={isActive ? tr("Stop browser before deleting") : tr("Delete")}><Icon.Trash size={16} /></button>
+                  <button className="icon-btn danger" onClick={() => remove(p.id)} disabled={isActive} title={isActive ? tr("Stop the browser before deleting this profile") : tr("Move to recycle bin")} aria-label={tr("Move to recycle bin")}><Icon.Trash size={16} /></button>
                   <button
                     className="icon-btn"
                     onClick={(e) => { e.stopPropagation(); ctx.open(e, profileMenu(p)); }}
@@ -2251,7 +2264,7 @@ function InlineEditor({
         await setGpu(id, true);
         return;
       }
-      console.warn(tr("recommended fingerprint is not in the loaded library: {0}", id));
+      console.warn(tr("Recommended template is missing from the library: {0}", id));
     } catch (e) {
       if (request !== gpuRecommendationRequest.current) return;
       console.warn("fingerprint recommendation failed:", e);
@@ -2367,11 +2380,11 @@ function InlineEditor({
           </label>
 
           <label>
-            <span className="lbl">{tr("GPU / device (from Fingerprint Library)")}</span>
+            <span className="lbl">{tr("GPU / device (from Template Library)")}</span>
             <CSSelect
               value={f.gpu_preset_id}
               onChange={(v) => setGpu(v)}
-              placeholder={tr("— no {0} fingerprints in library —", osFilter)}
+              placeholder={tr("No {0} templates in the library", osFilter)}
               options={gpusForOs.map((g) => ({ value: g.id, label: g.label }))}
             />
           </label>
@@ -3010,11 +3023,11 @@ function ProxiesView() {
         else failed += 1;
       }
       await reload();
-      const summary = tr("Bulk test done: {0} passed, {1} failed{2}", passed, failed, incomplete > 0 ? `, ${incomplete} incomplete` : "");
+      const summary = tr("Bulk test done: {0} passed, {1} failed, {2} incomplete", passed, failed, incomplete);
       if (failed === 0 && incomplete === 0) toast.ok(summary);
       else toast.info(summary);
     } catch (e) {
-      toast.err(tr("Bulk test failed: {0}", e));
+      toast.err(tr("Bulk test failed: {0}", tr(String(e))));
     } finally {
       setBusy((state) => {
         const next = { ...state };
@@ -3033,16 +3046,25 @@ function ProxiesView() {
       return;
     }
     if ((await confirmModal({ title: tr("Delete proxies"), message: tr("Delete {0} prox{1}?", ids.length, ids.length === 1 ? "y" : "ies"), danger: true })) !== true) return;
+    const deleted = new Set<string>();
     for (const id of ids) {
-      try { await invoke("proxy_delete", { id }); } catch (e) { toast.err(String(e)); }
+      try {
+        await invoke("proxy_delete", { id });
+        deleted.add(id);
+      } catch (e) {
+        const proxy = proxies.find((entry) => entry.id === id);
+        toast.err(tr("Could not delete proxy {0}: {1}", proxy?.name || id, tr(String(e))));
+      }
     }
-    setProxySel(new Set());
+    setProxySel((current) => new Set([...current].filter((id) => !deleted.has(id))));
     reload();
-    toast.ok(tr("Deleted {0}", ids.length));
+    const failed = ids.length - deleted.size;
+    if (failed) toast.err(tr("Deleted {0} proxies; {1} could not be deleted", deleted.size, failed));
+    else toast.ok(tr("Deleted {0} proxies", deleted.size));
   };
 
-  // Export in bulk-import format so round-trip preserves country tag.
-  const bulkExport = () => {
+  // Use the bulk-import format to preserve the country tag.
+  const copySelectedProxies = () => {
     const targets = proxies.filter((p) => proxySel.has(p.id));
     if (targets.length === 0) return;
     const lines = targets.map((p) => {
@@ -3058,7 +3080,7 @@ function ProxiesView() {
     );
   };
 
-  // Import from clipboard (one per line, bulkExport format).
+  // Import from clipboard (one proxy per line).
   const bulkImportClipboard = async () => {
     try {
       const text = await clip.read();
@@ -3093,7 +3115,7 @@ function ProxiesView() {
       </PageToolbar>
       <SelectionBar count={proxySel.size}>
         <button className="btn-ghost btn-sm" onClick={bulkTest}><Icon.Refresh size={16} /> {tr("Test")}</button>
-        <button className="btn-ghost btn-sm" onClick={bulkExport}><Icon.Upload size={16} /> {tr("Export")}</button>
+        <button className="btn-ghost btn-sm" onClick={copySelectedProxies}><Copy size={16} /> {tr("Copy selected proxies")}</button>
         <button
           className="btn-ghost btn-sm danger"
           onClick={bulkDelete}
@@ -3827,7 +3849,7 @@ function FingerprintsView() {
 
   const reload = async () => {
     try { setItems(await invoke<FingerprintEntry[]>("fingerprint_list")); setLoadError(null); }
-    catch (e) { setLoadError(String(e)); }
+    catch (e) { setLoadError(tr(String(e))); }
     finally { setLoading(false); }
   };
   useEffect(() => { reload(); }, []);
@@ -3837,17 +3859,18 @@ function FingerprintsView() {
       const meta = await invoke<ProfileMeta>("profile_create_from_template", { templateId: id });
       toast.ok(tr("Created \"{0}\" — open Browsers to edit", meta.name));
     } catch (e) {
-      toast.err(String(e));
+      toast.err(tr("Could not create an environment from this template: {0}", tr(String(e))));
     }
   };
 
   const remove = async (id: string) => {
-    if ((await confirmModal({ title: tr("Remove fingerprint"), message: tr("Remove this fingerprint from the library?"), danger: true })) !== true) return;
+    const actionLabel = tr("Delete template");
+    if ((await confirmModal({ title: actionLabel, message: tr("Delete this template from the template library?"), danger: true, confirmLabel: actionLabel })) !== true) return;
     try {
       await invoke("fingerprint_delete", { id });
-      toast.ok(tr("Removed"));
+      toast.ok(tr("Template deleted"));
       reload();
-    } catch (e) { toast.err(String(e)); }
+    } catch (e) { toast.err(tr("Could not delete the template: {0}", tr(String(e)))); }
   };
 
   const importJsonFile = async () => {
@@ -3855,31 +3878,31 @@ function FingerprintsView() {
       const txt = await pickJsonText();
       if (txt === null) return;
       const e = await invoke<FingerprintEntry>("fingerprint_import", { jsonText: txt, idHint: null });
-      toast.ok(tr("Imported \"{0}\"", e.label));
+      toast.ok(tr("Imported template {0}", e.label));
       reload();
-    } catch (e) { toast.err(String(e)); }
+    } catch (e) { toast.err(tr("Could not import the template: {0}", tr(String(e)))); }
   };
 
   return (
     <section className="page">
-      <PageToolbar title={tr("Fingerprint Library")}>
+      <PageToolbar title={tr("Template Library")}>
           <button
             className="btn-ghost"
             onClick={async () => {
               try {
                 await invoke("open_fingerprint_dir");
-              } catch (e) { toast.err(String(e)); }
+              } catch (e) { toast.err(tr("Could not open the template library folder: {0}", tr(String(e)))); }
             }}
             title={tr("Reveal the on-disk library folder; drop JSONs here to add them")}
           >
-            <FolderOpen /> {tr("Library folder")} </button>
-          <button className="btn-ghost" onClick={importJsonFile}><FileUp /> {tr("Import from file")}</button>
+            <FolderOpen /> {tr("Template library folder")} </button>
+          <button className="btn-ghost" onClick={importJsonFile}><FileUp /> {tr("Import template file")}</button>
           <button className="btn-primary" onClick={() => setImporterOpen(true)}><Plus /> {tr("Paste JSON")}</button>
       </PageToolbar>
-      {loadError !== null && <ListState kind="error" text={tr("Unable to load fingerprints: {0}", loadError)} />}
+      {loadError !== null && <ListState kind="error" text={tr("Unable to load template library: {0}", loadError)} />}
       {loading ? <ListState kind="loading" text={tr("Loading…")} /> : items.length > 0
         ? <LibraryGroups items={items} onUse={use} onRemove={remove} />
-        : loadError === null && <ListState kind="empty" text={tr("No fingerprints yet")} />}
+        : loadError === null && <ListState kind="empty" text={tr("No templates yet")} />}
       {importerOpen && (
         <FingerprintImporter onClose={() => { setImporterOpen(false); reload(); }} />
       )}
@@ -3928,10 +3951,10 @@ function LibraryGroups({
                 </header>
                 <p className="muted small">{t.gpu || "—"}</p>
                 <footer className="library-card-foot">
-                  <button className="btn-sm btn-ghost" onClick={() => onUse(t.id)}><Plus /> {tr("Use")}</button>
+                  <button className="btn-sm btn-ghost" onClick={() => onUse(t.id)}><Plus /> {tr("Create environment from this template")}</button>
                   {t.builtin
                     ? <span className="library-tag">{tr("built-in")}</span>
-                    : <button className="icon-btn danger" onClick={() => onRemove(t.id)} title={tr("Remove")} aria-label={tr("Remove")}><Trash /></button>}
+                    : <button className="icon-btn danger" onClick={() => onRemove(t.id)} title={tr("Delete template")} aria-label={tr("Delete template")}><Trash /></button>}
                 </footer>
               </article>
             ))}
@@ -3948,15 +3971,15 @@ function FingerprintImporter({ onClose }: { onClose: () => void }) {
   const save = async () => {
     try {
       const e = await invoke<FingerprintEntry>("fingerprint_import", { jsonText: text, idHint: name || null });
-      toast.ok(tr("Imported \"{0}\"", e.label));
+      toast.ok(tr("Imported template {0}", e.label));
       onClose();
-    } catch (e) { toast.err(String(e)); }
+    } catch (e) { toast.err(tr("Could not import the template: {0}", tr(String(e)))); }
   };
   return (
     <DialogBackdrop onClose={onClose} dismissOnBackdrop={false}>
       <div className="dialog dialog-wide">
         <header className="dialog-head">
-          <h2>{tr("Paste FingerprintConfig JSON")}</h2>
+          <h2>{tr("Import template from JSON")}</h2>
           <button className="icon-btn" onClick={onClose} aria-label={tr("Close")} title={tr("Close")}><X /></button>
         </header>
         <div className="dialog-body">
@@ -4291,7 +4314,7 @@ function RuntimeUpdateRow({
   updating?: boolean;
 }) {
   const status = tone === "current"
-    ? tr("Up to date")
+    ? tr("No update needed")
     : tone === "available"
       ? tr("Update available")
       : tone === "missing"
@@ -4398,7 +4421,7 @@ function RuntimeUpdateCard() {
 
   const chromiumDetail = result
     ? result.chromium_installed
-      ? tr("Installed {0} · Latest {1}", result.chromium_installed_version ?? "unknown", result.chromium_latest_version ?? "unknown")
+      ? tr("Installed {0} · Launcher target {1}", result.chromium_installed_version ?? tr("unknown"), result.chromium_latest_version ?? tr("unknown"))
       : tr("The local Chromium runtime is incomplete.")
     : tr("Compare the installed browser engine with the runtime pinned to this launcher.");
   const lastAttempt = snapshot?.last_attempt_at ?? null;
@@ -4434,7 +4457,7 @@ function RuntimeUpdateCard() {
           updating={updating === "chromium"}
         />
         <RuntimeUpdateRow
-          label={tr("Fingerprint library")}
+          label={tr("Template Library")}
           detail={result?.fingerprints_installed === false
             ? tr("The bundled fingerprint templates are incomplete.")
             : result?.fingerprints_check_available === false
@@ -4469,12 +4492,12 @@ function RuntimeUpdateCard() {
 
       {checkError && (
         <div className="runtime-update-error">
-          {lastAttempt ? tr("Last check failed {0}: ", fmtTs(lastAttempt)) : tr("Last check failed: ")}{checkError}
+          {lastAttempt ? tr("Last check failed {0}: ", fmtTs(lastAttempt)) : tr("Last check failed: ")}{tr(checkError)}
         </div>
       )}
-      {actionError && <div className="runtime-update-error">{actionError}</div>}
+      {actionError && <div className="runtime-update-error" role="alert">{tr(actionError)}</div>}
       <div className="runtime-update-note">
-         {tr("ShardX Launcher itself is excluded from update checks. Engine and Widevine updates stop running browsers first.")} </div>
+         {tr("This section checks runtime components. Close all browsers before updating and wait for any starting browsers to finish before closing them.")} </div>
     </div>
   );
 }
@@ -4676,7 +4699,7 @@ function SettingsView({ workspaceBackup }: { workspaceBackup: ReturnType<typeof 
       <div className="card settings-card">
         <h3>{tr("MCP server")}</h3>
         <p className="muted">
-           {tr("Download the")} <strong>MCP</strong>  {tr("server source (lets an AI client drive profiles and a CDP browser) into a folder you choose. The app does not run it — install its deps and register it with your MCP client per the included README. Requires Node.js.")} </p>
+           {tr("The MCP server source is downloaded to shardx-launcher/mcp in the portable data directory. Follow the included README to install dependencies with Node.js and register the server with your MCP client.")} </p>
         <button className="btn-ghost" onClick={downloadMcp} disabled={mcpBusy}>
           <Icon.Download size={16} /> {mcpBusy ? tr("Downloading…") : tr("Download MCP server")}
         </button>

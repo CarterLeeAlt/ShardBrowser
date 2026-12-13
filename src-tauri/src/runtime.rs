@@ -1203,7 +1203,7 @@ async fn install_snapshot(
             fs::create_dir(&incoming)?;
             let archive = ArchiveSpec {
                 key: FINGERPRINTS_ARCHIVE_KEY.into(),
-                label: "Fingerprint library".into(),
+                label: "Template Library".into(),
             };
             next.fingerprints_etag =
                 Some(download_and_extract(window, &archive, &incoming, metadata).await?);

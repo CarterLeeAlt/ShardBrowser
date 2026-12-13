@@ -65,7 +65,7 @@ export function useWorkspaceBackup(confirm: (preview: RestorePreview) => Promise
         const summary = await invoke<Summary>("workspace_backup_export", { path, folders: readWorkspaceFolders() });
         setResult({ error: false, message: tr("Backed up {0} browser profiles and {1} proxies to {2}.", summary.profiles, summary.proxies, path) });
       } else {
-        const path = await open({ title: tr("Restore from backup"), multiple: false, filters: filter });
+        const path = await open({ title: tr("Restore complete backup"), multiple: false, filters: filter });
         if (typeof path !== "string") return;
         if (readWorkspaceFolders().length) throw new Error(tr("Restore requires an empty workspace (custom folders already exist)"));
         const preview = await invoke<RestorePreview>("workspace_backup_inspect", { path });
@@ -77,12 +77,14 @@ export function useWorkspaceBackup(confirm: (preview: RestorePreview) => Promise
         try {
           writeWorkspaceFolders(restored.folders);
         } catch {
-          throw new Error(tr("Browser profiles and proxies were restored, but custom folders could not be saved."));
+          setResult({ error: true, message: tr("Browser profiles and proxies were restored, but custom folders could not be saved.") });
+          return;
         }
         setResult({ error: false, message: tr("Restored {0} browser profiles and {1} proxies.", restored.profiles, restored.proxies) });
       }
     } catch (error) {
-      setResult({ error: true, message: tr(error instanceof Error ? error.message : String(error)) });
+      const detail = tr(error instanceof Error ? error.message : String(error));
+      setResult({ error: true, message: tr(mode === "export" ? "Could not export the complete backup: {0}" : "Could not restore the complete backup: {0}", detail) });
     } finally {
       running.current = false;
       setStatus(null);
@@ -94,15 +96,16 @@ export function useWorkspaceBackup(confirm: (preview: RestorePreview) => Promise
 
 export function WorkspaceRestoreDetails({ preview }: { preview: RestorePreview }) {
   return <div className="workspace-restore-preview">
+    {preview.profiles > 0 && <p>{tr("Restored profiles will use the environment fingerprints saved in the backup.")}</p>}
     <p>{tr("The template library will use the templates already installed on this computer.")}</p>
     {preview.extensions.length > 0 && <details className="workspace-restore-details"
       open={preview.extensions.some((extension) => extension.action !== "local") || undefined}>
-      <summary>{tr("Extensions on this computer")}</summary>
+      <summary>{tr("Extension restore details")}</summary>
       <ul>{preview.extensions.map((extension) => <li key={extension.id}>
-        <strong>{extension.name}</strong> {extension.name !== extension.id && <code>{extension.id}</code>}
+        {extension.name !== extension.id && <strong>{extension.name} </strong>}<code>{extension.id}</code>
         <div className="muted">
           {extension.action === "disable"
-            ? <>{tr("Disabled after restore.")} {tr(extension.reason)}</>
+            ? tr("Skip this extension: {0}", tr(extension.reason))
             : extension.action === "local"
               ? tr("Using local version {0}.", extension.version)
               : tr("Installing version {0} from the backup.", extension.version)}
@@ -120,7 +123,7 @@ export function WorkspaceBackup({ run, status, result }: ReturnType<typeof useWo
     <h3 id="workspace-backup-title">{tr("Backup and restore")}</h3>
     <div className="row-inline">
       <button className="btn-ghost" disabled={status !== null} onClick={() => void run("export")}><Download /> {tr("Export complete backup")}</button>
-      <button className="btn-ghost" disabled={status !== null} onClick={() => void run("restore")}><Upload /> {tr("Restore from backup")}</button>
+      <button className="btn-ghost" disabled={status !== null} onClick={() => void run("restore")}><Upload /> {tr("Restore complete backup")}</button>
     </div>
     {status && status !== "confirm" && <p role="status" className="muted">{tr(status === "export" ? "Exporting backup…" : status === "inspect" ? "Verifying backup…" : "Restoring backup…")}</p>}
     {result && <p role={result.error ? "alert" : "status"} className={result.error ? "storage-error" : "muted"}>{result.message}</p>}

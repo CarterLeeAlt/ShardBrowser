@@ -23,7 +23,7 @@ export function TrashView({ confirm, onSuccess, onError }: StorageViewProps) {
       setEntries(current);
       setSelected((ids) => new Set([...ids].filter((id) => current.some((entry) => entry.id === id))));
       setError("");
-    } catch (e) { setError(String(e)); }
+    } catch (e) { setError(tr(String(e))); }
     finally { setLoading(false); }
   };
   useEffect(() => { void reload(); }, []);
@@ -41,7 +41,8 @@ export function TrashView({ confirm, onSuccess, onError }: StorageViewProps) {
   };
   const purge = async (all: boolean) => {
     const count = all ? entries.length : selected.size;
-    if (!count || !await confirm(all ? tr("Empty recycle bin") : tr("Delete permanently"), tr("Permanently delete {0} profiles and their browser data? This cannot be undone.", count))) return;
+    const actionLabel = all ? tr("Empty recycle bin") : tr("Delete permanently");
+    if (!count || !await confirm(actionLabel, tr("Permanently delete {0} profiles and their browser data? This cannot be undone.", count), actionLabel)) return;
     setBusy(true);
     try {
       const removed = await invoke<number>(all ? "trash_empty" : "trash_purge", all ? {} : { ids: [...selected] });
@@ -56,7 +57,7 @@ export function TrashView({ confirm, onSuccess, onError }: StorageViewProps) {
     </PageToolbar>
     {error && <ListState kind="error" text={tr("Unable to load recycle bin: {0}", error)} />}
     <SelectionBar count={selected.size}>
-      <button className="btn-ghost btn-sm" disabled={busy} onClick={() => void restore([...selected])}>{tr("Restore selected")}</button>
+      <button className="btn-ghost btn-sm" disabled={busy} onClick={() => void restore([...selected])}>{tr("Restore profiles")}</button>
       <button className="btn-ghost btn-sm danger" disabled={busy} onClick={() => void purge(false)}>{tr("Delete permanently")}</button>
     </SelectionBar>
     {loading ? <ListState kind="loading" text={tr("Loading…")} /> : entries.length === 0 ? !error && <ListState kind="empty" text={tr("Recycle bin is empty")} /> :
@@ -66,7 +67,7 @@ export function TrashView({ confirm, onSuccess, onError }: StorageViewProps) {
           <td><input type="checkbox" aria-label={entry.name} disabled={busy} checked={selected.has(entry.id)} onChange={(e) => setSelected((current) => { const next = new Set(current); if (e.target.checked) next.add(entry.id); else next.delete(entry.id); return next; })} /></td>
           <td>{entry.name}<div className="muted table-detail">{entry.profile_id}</div></td><td>{entry.folder || "—"}</td>
           <td>{date(entry.deleted_at)}</td><td>{date(entry.expires_at)}</td><td>{(entry.size_bytes / 1024 / 1024).toFixed(1)} MiB</td>
-          <td><button className="btn-ghost btn-sm" disabled={busy || Date.now() >= entry.expires_at * 1000} onClick={() => void restore([entry.id])}>{tr("Restore")}</button></td>
+          <td><button className="btn-ghost btn-sm" disabled={busy || Date.now() >= entry.expires_at * 1000} onClick={() => void restore([entry.id])}>{tr("Restore profiles")}</button></td>
         </tr>)}</tbody>
       </table></div>}
   </section>;

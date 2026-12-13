@@ -29,7 +29,7 @@ function useExtensions() {
   const [loading, setLoading] = useState(true);
   const reload = async () => {
     try { setEntries(await invoke<ExtensionEntry[]>("extension_list")); setError(""); }
-    catch (e) { setError(String(e)); }
+    catch (e) { setError(tr(String(e))); }
     finally { setLoading(false); }
   };
   useEffect(() => { void reload(); }, []);
@@ -43,24 +43,25 @@ export function ExtensionPicker({ value, onChange }: { value: string[]; onChange
   return (
     <div className="extension-picker">
       <div className="ie-section-title">{tr("Extensions")}</div>
-      {loading ? <p className="muted small">{tr("Loading…")}</p> : <>
+      {loading ? <p className="muted small">{tr("Loading…")}</p> : error ? (
+        <p className="storage-error" role="alert">{tr("Unable to load extensions: {0}", error)}</p>
+      ) : <>
         {entries.length === 0 && <p className="muted small">{tr("Import extensions in the Extension Library, then select them here.")}</p>}
         {entries.map((entry) => <label className="extension-choice" key={entry.id}>
           <input type="checkbox" checked={value.includes(entry.id)} disabled={!!entry.error && !value.includes(entry.id)} onChange={(e) => onChange(e.target.checked ? [...value, entry.id] : value.filter((id) => id !== entry.id))} />
-          <span>{entry.name} <span className="muted small">{entry.version}</span>{entry.error && <span className="storage-error"> — {entry.error}</span>}</span>
+          <span>{entry.name} <span className="muted small">{entry.version}</span>{entry.error && <span className="storage-error"> · {tr(entry.error)}</span>}</span>
         </label>)}
         {missing.map((id) => <label className="extension-choice" key={id}>
           <input type="checkbox" checked onChange={() => onChange(value.filter((item) => item !== id))} />
           <span className="storage-error">{tr("Missing extension: {0}", id)}</span>
         </label>)}
       </>}
-      {error && <p className="storage-error" role="alert">{tr("Unable to load extensions: {0}", error)}</p>}
     </div>
   );
 }
 
 export type StorageViewProps = {
-  confirm: (title: string, message: string) => Promise<boolean>;
+  confirm: (title: string, message: string, confirmLabel?: string) => Promise<boolean>;
   onSuccess: (message: string) => void;
   onError: (message: string) => void;
 };
@@ -80,7 +81,7 @@ export function ExtensionsView({ confirm, onSuccess, onError }: StorageViewProps
         onSuccess(changed.length ? tr("Extensions updated: {0}", changed.join("; ")) : tr("Default extensions are up to date"));
       }
       await reload();
-    } catch (e) { onError(String(e)); }
+    } catch (e) { onError(tr("Extension sync failed: {0}", tr(String(e)))); }
     finally { setSyncing(false); }
   };
   const importLocal = async (directory: boolean) => {
@@ -97,14 +98,15 @@ export function ExtensionsView({ confirm, onSuccess, onError }: StorageViewProps
         catch (e) { onError(tr("Could not import {0}: {1}", path, tr(String(e)))); }
       }
       if (count) onSuccess(tr("Imported {0} extensions", count));
-    } catch (e) { onError(String(e)); }
+    } catch (e) { onError(tr("Could not import extensions: {0}", tr(String(e)))); }
     finally { setBusy(false); }
   };
   const remove = async (entry: ExtensionEntry) => {
-    if (!await confirm(tr("Delete extension"), tr("Delete {0} from the extension library?", entry.name))) return;
+    const actionLabel = tr("Delete extension");
+    if (!await confirm(actionLabel, tr("Delete {0} from the extension library?", entry.name), actionLabel)) return;
     setBusy(true);
     try { await invoke("extension_delete", { id: entry.id }); onSuccess(tr("Extension deleted")); }
-    catch (e) { onError(tr(String(e))); }
+    catch (e) { onError(tr("Could not delete extension {0}: {1}", entry.name, tr(String(e)))); }
     finally { setBusy(false); }
   };
   return <section className="page">
@@ -121,8 +123,8 @@ export function ExtensionsView({ confirm, onSuccess, onError }: StorageViewProps
           <header className="library-card-head"><h3 title={entry.name}>{entry.name}</h3><span className="library-tag" title={entry.version}>{entry.version}</span></header>
           <p className="muted">{entry.description}</p>
           <code className="extension-id">{entry.id}</code>
-          {entry.error && <p className="storage-error" role="alert">{tr("Extension unavailable: {0}", entry.error)}</p>}
-          {entry.usage_error && <p className="storage-error" role="alert">{entry.usage_error}</p>}
+          {entry.error && <p className="storage-error" role="alert">{tr("Extension unavailable: {0}", tr(entry.error))}</p>}
+          {entry.usage_error && <p className="storage-error" role="alert">{tr(entry.usage_error)}</p>}
           <footer className="library-card-foot">
             <span className="small" title={entry.profile_names.join(", ")}>{tr("{0} profiles · {1} recycle-bin items", entry.profile_names.length, entry.trash_count)}</span>
             <button className="icon-btn danger" aria-label={tr("Delete extension")} disabled={busy || referenced} title={referenced ? tr("Remove profile and recycle-bin references before deleting this extension") : tr("Delete extension")} onClick={() => void remove(entry)}><Trash /></button>
