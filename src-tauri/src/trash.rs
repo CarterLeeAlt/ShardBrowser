@@ -236,6 +236,7 @@ pub fn restore(id: &str) -> Result<String> {
         store::atomic_write_sensitive(&pending, &serde_json::to_vec_pretty(&stored)?)?;
         let mut moves = Vec::new();
         if dir.join("user-data").exists() {
+            crate::portable_login::prepare_restored_data(&stored.meta.id, &dir.join("user-data"))?;
             moves.push(profile::FileMove {
                 from: dir.join("user-data"),
                 to: user_data,

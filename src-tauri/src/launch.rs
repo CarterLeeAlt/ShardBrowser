@@ -42,6 +42,7 @@ pub async fn launch_profile(
     crate::runtime::ensure_migration_complete()?;
     let bin = resolve_binary()?;
     let mut stored = profile::load_raw(profile_id)?;
+    crate::portable_login::prepare_launch(profile_id, stored.meta.temporary)?;
     let extension_paths = crate::extensions::load_paths(&stored.meta.extensions)?;
     // Older editor builds reconstructed an existing profile from its donor
     // fingerprint whenever an unrelated field such as NAME changed. That

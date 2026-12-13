@@ -404,6 +404,7 @@ pub(crate) fn user_data_sources(root: &Path) -> Result<Vec<SourceEntry>> {
     }
     let mut sources = Vec::new();
     collect_user_data_entries(root, root, &mut sources, &directories, 0)?;
+    sources.retain(|entry| entry.relative != Path::new(crate::portable_login::PROFILE_KEY_FILE));
     Ok(sources)
 }
 
@@ -1177,6 +1178,10 @@ pub(crate) fn import(paths: Vec<String>) -> std::result::Result<ProfileBackupSum
                 if final_user_data.exists() {
                     bail!("restored profile id already exists");
                 }
+                crate::portable_login::prepare_restored_data(
+                    &item.new_profile_id,
+                    &item.staged_user_data,
+                )?;
                 fs::rename(&item.staged_user_data, &final_user_data)?;
                 profile::save_restored(&mut item.profile)?;
                 imported_ids.push(item.new_profile_id.clone());

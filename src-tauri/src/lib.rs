@@ -18,6 +18,7 @@ mod launch;
 mod mcp_setup;
 mod operations;
 mod pixel_font_data;
+mod portable_login;
 mod process;
 mod profile;
 mod profile_backup;
@@ -1333,6 +1334,30 @@ async fn profile_backup_import(
 // ---- Settings ----
 
 #[tauri::command]
+async fn portable_login_status() -> Result<portable_login::Status, String> {
+    tokio::task::spawn_blocking(portable_login::status)
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn portable_login_set_password(password: String) -> Result<portable_login::Status, String> {
+    tokio::task::spawn_blocking(move || portable_login::set_password(password))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn portable_login_unlock(password: String) -> Result<portable_login::Status, String> {
+    tokio::task::spawn_blocking(move || portable_login::unlock(password))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
 async fn workspace_backup_export(
     path: std::path::PathBuf,
     folders: Vec<String>,
@@ -1547,6 +1572,9 @@ pub fn run() {
             proxy_bulk_save,
             launch,
             launch_cancel,
+            portable_login_status,
+            portable_login_set_password,
+            portable_login_unlock,
             settings_get,
             settings_save,
             api_info,

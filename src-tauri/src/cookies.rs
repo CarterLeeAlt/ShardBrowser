@@ -140,6 +140,21 @@ pub fn install_os_crypt_key(udd: &Path, key: &[u8]) -> Result<()> {
     win::write_key(&udd.join("Local State"), key)
 }
 
+pub(crate) struct LoginKey {
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) current: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub(crate) audited: bool,
+}
+
+/// Inspect Chromium's existing credentials without initializing a new key.
+pub(crate) fn inspect_login_key(udd: &Path) -> Result<Option<LoginKey>> {
+    win::inspect_login_key(&udd.join("Local State"))
+}
+
+pub(crate) fn prepare_login_key(udd: &Path, key: &[u8]) -> Result<(Vec<u8>, [u8; 32])> {
+    win::prepare_login_key(&udd.join("Local State"), key)
+}
+
 fn cipher_decrypt(key: &[u8], body: &[u8]) -> Option<Vec<u8>> {
     win::gcm_decrypt(key, body)
 }
@@ -154,11 +169,14 @@ mod win {
     };
     use anyhow::{anyhow, Context, Result};
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
     use std::path::Path;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
-        CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_AUDIT, CRYPTPROTECT_UI_FORBIDDEN,
+        CRYPT_INTEGER_BLOB,
     };
+    use zeroize::{Zeroize, Zeroizing};
 
     const DPAPI_TAG: &[u8] = b"DPAPI";
 
@@ -201,13 +219,14 @@ mod win {
             pbData: std::ptr::null_mut(),
         };
         let ok = if protect {
+            let description: Vec<u16> = "ShardX Browser".encode_utf16().chain(Some(0)).collect();
             CryptProtectData(
                 &in_blob,
+                description.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                std::ptr::null(),
-                0,
+                CRYPTPROTECT_AUDIT | CRYPTPROTECT_UI_FORBIDDEN,
                 &mut out_blob,
             )
         } else {
@@ -217,7 +236,7 @@ mod win {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                0,
+                CRYPTPROTECT_UI_FORBIDDEN,
                 &mut out_blob,
             )
         };
@@ -227,7 +246,11 @@ mod win {
                 if protect { "protect" } else { "unprotect" }
             ));
         }
-        let out = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        let bytes = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let out = bytes.to_vec();
+        if !protect {
+            bytes.zeroize();
+        }
         LocalFree(out_blob.pbData as _);
         Ok(out)
     }
@@ -244,49 +267,78 @@ mod win {
     }
 
     fn read_key(ls_path: &Path) -> Result<Option<Vec<u8>>> {
-        if !ls_path.exists() {
+        let json = read_state(ls_path)?;
+        wrapped_key(&json)?
+            .map(|blob| unsafe { dpapi(&blob, false) })
+            .transpose()
+    }
+
+    fn read_state(path: &Path) -> Result<serde_json::Value> {
+        let json: serde_json::Value = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("parse Local State")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(error) => return Err(error).context("read Local State"),
+        };
+        anyhow::ensure!(json.is_object(), "Invalid Chromium Local State");
+        anyhow::ensure!(
+            json.get("os_crypt").is_none_or(|value| value.is_object()),
+            "Invalid Chromium encryption settings"
+        );
+        Ok(json)
+    }
+
+    fn wrapped_key(json: &serde_json::Value) -> Result<Option<Vec<u8>>> {
+        let Some(value) = json["os_crypt"].get("encrypted_key") else {
+            return Ok(None);
+        };
+        let encoded = value.as_str().context("Invalid Chromium encrypted key")?;
+        if encoded.is_empty() {
             return Ok(None);
         }
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(ls_path).context("read Local State")?)
-                .context("parse Local State")?;
-        let enc = match json
-            .get("os_crypt")
-            .and_then(|o| o.get("encrypted_key"))
-            .and_then(|k| k.as_str())
-        {
-            Some(s) => s,
-            None => return Ok(None),
+        let blob = STANDARD.decode(encoded).context("base64 encrypted_key")?;
+        anyhow::ensure!(
+            blob.starts_with(DPAPI_TAG) && blob.len() > DPAPI_TAG.len(),
+            "encrypted_key missing DPAPI tag"
+        );
+        Ok(Some(blob[DPAPI_TAG.len()..].to_vec()))
+    }
+
+    pub fn inspect_login_key(ls_path: &Path) -> Result<Option<super::LoginKey>> {
+        let json = read_state(ls_path)?;
+        let app_bound = &json["os_crypt"]["app_bound_encrypted_key"];
+        anyhow::ensure!(
+            app_bound.is_null() || app_bound.as_str() == Some(""),
+            "Browser uses device-bound encryption"
+        );
+        let Some(wrapped) = wrapped_key(&json)? else {
+            return Ok(None);
         };
-        let blob = STANDARD.decode(enc).context("base64 encrypted_key")?;
-        if blob.len() <= DPAPI_TAG.len() || &blob[..DPAPI_TAG.len()] != DPAPI_TAG {
-            return Err(anyhow!("encrypted_key missing DPAPI tag"));
-        }
-        Ok(Some(unsafe { dpapi(&blob[DPAPI_TAG.len()..], false)? }))
+        let current = unsafe { dpapi(&wrapped, false) }.ok().map(Zeroizing::new);
+        anyhow::ensure!(
+            current.as_ref().is_none_or(|key| key.len() == 32),
+            "Invalid Chromium encrypted key"
+        );
+        Ok(Some(super::LoginKey {
+            fingerprint: Sha256::digest(wrapped).into(),
+            current,
+            audited: json["os_crypt"]["audit_enabled"].as_bool().unwrap_or(false),
+        }))
+    }
+
+    pub fn prepare_login_key(ls_path: &Path, key: &[u8]) -> Result<(Vec<u8>, [u8; 32])> {
+        let mut json = read_state(ls_path)?;
+        let wrapped = unsafe { dpapi(key, true)? };
+        let fingerprint = Sha256::digest(&wrapped).into();
+        let mut tagged = DPAPI_TAG.to_vec();
+        tagged.extend_from_slice(&wrapped);
+        json["os_crypt"]["encrypted_key"] = serde_json::Value::String(STANDARD.encode(&tagged));
+        json["os_crypt"]["audit_enabled"] = serde_json::Value::Bool(true);
+        Ok((serde_json::to_vec(&json)?, fingerprint))
     }
 
     pub fn write_key(ls_path: &Path, key: &[u8]) -> Result<()> {
-        let wrapped = unsafe { dpapi(key, true)? };
-        let mut tagged = DPAPI_TAG.to_vec();
-        tagged.extend_from_slice(&wrapped);
-        let b64 = STANDARD.encode(&tagged);
-
-        // Merge into existing Local State or create minimal one.
-        let mut json: serde_json::Value = if ls_path.exists() {
-            serde_json::from_str(&std::fs::read_to_string(ls_path)?)
-                .context("parse Local State before installing OSCrypt key")?
-        } else {
-            if let Some(p) = ls_path.parent() {
-                std::fs::create_dir_all(p).ok();
-            }
-            serde_json::json!({})
-        };
-        if !json.is_object() {
-            json = serde_json::json!({});
-        }
-        json["os_crypt"]["encrypted_key"] = serde_json::Value::String(b64);
-        crate::store::atomic_write(ls_path, serde_json::to_string(&json)?.as_bytes())?;
-        Ok(())
+        let (bytes, _) = prepare_login_key(ls_path, key)?;
+        crate::store::atomic_write(ls_path, &bytes)
     }
 }
 

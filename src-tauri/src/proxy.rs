@@ -21,8 +21,8 @@ const BACKGROUND_TEST_CONCURRENCY: usize = 3;
 static TEST_CONCURRENCY: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
 static BACKGROUND_TEST_LIMIT: std::sync::OnceLock<tokio::sync::Semaphore> =
     std::sync::OnceLock::new();
-static PROXY_TEST_JOBS: OnceLock<Mutex<HashMap<(String, Uuid), Arc<ProxyTestJob>>>> =
-    OnceLock::new();
+type ProxyTestJobs = HashMap<(String, Uuid), Arc<ProxyTestJob>>;
+static PROXY_TEST_JOBS: OnceLock<Mutex<ProxyTestJobs>> = OnceLock::new();
 static PROXY_STORE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 static PROXY_HISTORY_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
@@ -2865,15 +2865,16 @@ mod snapshot_tests {
         let opened = open_bulk_preview("socks5://127.0.0.1:1", ProxyKind::Socks5).unwrap();
         let proxy = opened.preview.entries.into_iter().next().unwrap();
         let sample = snap("", "");
-        let mut sessions = PREVIEW_SESSIONS.get().unwrap().lock().unwrap();
-        sessions
-            .get_mut(&opened.session)
-            .unwrap()
-            .entries
-            .get_mut(&proxy.id)
-            .unwrap()
-            .test = Some((std::time::Instant::now(), sample.clone()));
-        drop(sessions);
+        {
+            let mut sessions = PREVIEW_SESSIONS.get().unwrap().lock().unwrap();
+            sessions
+                .get_mut(&opened.session)
+                .unwrap()
+                .entries
+                .get_mut(&proxy.id)
+                .unwrap()
+                .test = Some((std::time::Instant::now(), sample.clone()));
+        }
         assert!(!test.root.join("proxies-history.json").exists());
         let (added, mut tests) = bulk_save_with_entries(vec![proxy]).unwrap();
         attach_preview_results(opened.session, &mut tests);

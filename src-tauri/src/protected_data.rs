@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 const SCHEME: &str = "windows-dpapi-current-user";
 const CURRENT_VERSION: u8 = 2;
@@ -84,8 +85,11 @@ fn dpapi(input: &[u8], purpose: &[u8], protect: bool) -> Result<Vec<u8>> {
         ));
     }
 
-    let bytes =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    let buffer = unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
+    let bytes = buffer.to_vec();
+    if !protect {
+        buffer.zeroize();
+    }
     unsafe { LocalFree(output.pbData as _) };
     Ok(bytes)
 }

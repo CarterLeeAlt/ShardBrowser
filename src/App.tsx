@@ -57,6 +57,7 @@ import { AUTO_LANG, AUTO_TZ, defaultForm, fromStored, toStored, type GeoMode, ty
 import { tr } from "./i18n";
 import { ExtensionsView, ExtensionPicker, type ExtensionSyncStatus } from "./Extensions";
 import { TrashView } from "./Trash";
+import { PortableLoginCard, PortableLoginForm, usePortableLogin } from "./PortableLogin";
 import { updateWorkspaceFolders, useWorkspaceBackup, useWorkspaceFolders, WorkspaceBackup, WorkspaceRestoreDetails } from "./WorkspaceBackup";
 
 const OS_PLATFORMS = ["Windows", "macOS", "Linux"] as const;
@@ -579,6 +580,14 @@ export default function App() {
     onError: toast.err,
   };
   const [section, setSection] = useState<Section>("browsers");
+  const portableLogin = usePortableLogin((pending) => {
+    if (pending) {
+      setSection("settings");
+      toast.warn(tr("Browser data unlocked. {0} browsers need attention.", pending));
+    } else {
+      toast.ok(tr("Browser data unlocked"));
+    }
+  });
   const workspaceBackup = useWorkspaceBackup(async (preview) => {
     setSection("settings");
     return (await confirmModal({
@@ -685,16 +694,22 @@ export default function App() {
           />
           <main className="main" key={section}>
             <div className={`workspace-page${section === "browsers" || section === "proxies" ? " workspace-page-wide" : ""}`}>
-              {section === "browsers" && <BrowsersView />}
+              {section === "browsers" && <BrowsersView handlePortableLaunchError={portableLogin.handleLaunchError} />}
               {section === "proxies" && <ProxiesView />}
               {section === "fingerprints" && <FingerprintsView />}
               {section === "extensions" && <ExtensionsView {...storageViewProps} />}
               {section === "trash" && <TrashView {...storageViewProps} />}
-              {section === "settings" && <SettingsView workspaceBackup={workspaceBackup} />}
+              {section === "settings" && <SettingsView workspaceBackup={workspaceBackup} portableLogin={portableLogin} />}
             </div>
           </main>
           <ToastHost />
           <ConfirmHost />
+          {portableLogin.mode && (
+            <DialogBackdrop dismissOnBackdrop={false} onClose={() => portableLogin.setMode(undefined)}>
+              <PortableLoginForm key={portableLogin.mode} mode={portableLogin.mode} directory={portableLogin.status?.directory}
+                onClose={() => portableLogin.setMode(undefined)} onSubmit={portableLogin.submit} />
+            </DialogBackdrop>
+          )}
         </div>
       </FirstRunGate>
     </>
@@ -1081,7 +1096,7 @@ function FolderDropTab({
 
 type LauncherProcessState = { running: string[]; starting: string[]; stopping: string[] };
 
-function BrowsersView() {
+function BrowsersView({ handlePortableLaunchError }: { handlePortableLaunchError: (error: unknown) => boolean }) {
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1307,7 +1322,7 @@ function BrowsersView() {
       for (const warning of res.warnings ?? []) toast.warn(warning);
     } catch (e) {
       if (String(e) === "Launch cancelled") toast.info(tr("Launch cancelled"));
-      else toast.err(String(e));
+      else if (!handlePortableLaunchError(e)) toast.err(String(e));
     } finally {
       await refreshProcessState();
       setStartBusy((s) => {
@@ -1525,7 +1540,7 @@ function BrowsersView() {
         for (const warning of res.warnings ?? []) toast.warn(warning);
       } catch (e) {
         if (String(e) === "Launch cancelled") toast.info(tr("Launch cancelled"));
-        else toast.err(tr("Failed to launch {0}: {1}", id.slice(0, 8), e));
+        else if (!handlePortableLaunchError(e)) toast.err(tr("Failed to launch {0}: {1}", id.slice(0, 8), tr(String(e))));
       } finally {
         await refreshProcessState();
         setStartBusy((state) => {
@@ -4630,7 +4645,10 @@ function VersionPill() {
   );
 }
 
-function SettingsView({ workspaceBackup }: { workspaceBackup: ReturnType<typeof useWorkspaceBackup> }) {
+function SettingsView({ workspaceBackup, portableLogin }: {
+  workspaceBackup: ReturnType<typeof useWorkspaceBackup>;
+  portableLogin: ReturnType<typeof usePortableLogin>;
+}) {
   const defaultApiPort = 30325;
   const [s, setS] = useState<Settings>({
     theme: "dark",
@@ -4682,6 +4700,7 @@ function SettingsView({ workspaceBackup }: { workspaceBackup: ReturnType<typeof 
 
       <div className="settings-card-list">
         <WorkspaceBackup {...workspaceBackup} />
+        <PortableLoginCard controls={portableLogin} />
         <div className="card settings-card">
           <h3>{tr("Proxy geo checker")}</h3>
           <p className="muted">{tr("Preferred public IP geolocation provider. If it fails or responds slowly, other providers are queried within the same five-second budget.")}</p>
