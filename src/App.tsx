@@ -56,8 +56,11 @@ import { ExtensionsView, ExtensionPicker, type ExtensionSyncStatus } from "./Ext
 import { TrashView } from "./Trash";
 import { updateWorkspaceFolders, useWorkspaceBackup, useWorkspaceFolders, WorkspaceBackup, WorkspaceRestoreDetails } from "./WorkspaceBackup";
 
+const OS_PLATFORMS = ["Windows", "macOS", "Linux"] as const;
+type OsPlatform = (typeof OS_PLATFORMS)[number];
+
 // Host OS of the launcher window (never spoofed) — drives default OS tab + titlebar.
-function detectHostOs(): "macOS" | "Windows" | "Linux" {
+function detectHostOs(): OsPlatform {
   const ua = navigator.userAgent;
   if (/Windows/i.test(ua)) return "Windows";
   if (/Macintosh|Mac OS X/i.test(ua)) return "macOS";
@@ -2161,13 +2164,6 @@ function QuickEditDialog({
 
 // ---- inline editor ----
 
-type OsPlatform = "macOS" | "Windows" | "Linux";
-const OS_OPTIONS: { id: OsPlatform; label: string }[] = [
-  { id: "macOS",   label: "macOS"   },
-  { id: "Windows", label: "Windows" },
-  { id: "Linux",   label: "Linux"   },
-];
-
 function InlineEditor({
   draft, nameError, setDraft, proxies, fingerprints, onSave, onCancel, busy,
 }: {
@@ -2354,14 +2350,14 @@ function InlineEditor({
           <label>
             <span className="lbl">{tr("Operating system")}</span>
             <div className="seg">
-              {OS_OPTIONS.map((o) => (
+              {OS_PLATFORMS.map((platform) => (
                 <button
-                  key={o.id}
+                  key={platform}
                   type="button"
-                  className={`seg-btn ${osFilter === o.id ? "active" : ""}`}
-                  onClick={() => pickOs(o.id)}
+                  className={`seg-btn ${osFilter === platform ? "active" : ""}`}
+                  onClick={() => pickOs(platform)}
                 >
-                  {o.label}
+                  {platform}
                 </button>
               ))}
             </div>
@@ -3879,7 +3875,6 @@ function FingerprintsView() {
   );
 }
 
-/// Library entries grouped by OS (macOS → Windows → Linux → other).
 function LibraryGroups({
   items, onUse, onRemove,
 }: {
@@ -3888,7 +3883,6 @@ function LibraryGroups({
   onRemove: (id: string) => void;
 }) {
   const groups = useMemo(() => {
-    const order = ["macOS", "Windows", "Linux"];
     const buckets = new Map<string, FingerprintEntry[]>();
     for (const it of items) {
       const k = it.platform || "Other";
@@ -3896,8 +3890,8 @@ function LibraryGroups({
       buckets.get(k)!.push(it);
     }
     return [
-      ...order.filter((k) => buckets.has(k)).map((k) => [k, buckets.get(k)!] as const),
-      ...[...buckets.keys()].filter((k) => !order.includes(k)).map((k) => [k, buckets.get(k)!] as const),
+      ...OS_PLATFORMS.filter((platform) => buckets.has(platform)).map((platform) => [platform, buckets.get(platform)!] as const),
+      ...[...buckets].filter(([platform]) => !OS_PLATFORMS.some((knownPlatform) => knownPlatform === platform)),
     ];
   }, [items]);
 
