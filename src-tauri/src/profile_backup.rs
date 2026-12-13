@@ -1372,11 +1372,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let workspace_path = test
-            .root
-            .parent()
-            .unwrap()
-            .join(format!("{}.shardx-workspace", uuid::Uuid::new_v4()));
+        let workspace_path = test.root.parent().unwrap().join(format!(
+            "{}.{}",
+            uuid::Uuid::new_v4(),
+            crate::workspace_backup::EXTENSION
+        ));
         let summary = crate::workspace_backup::export(workspace_path.clone(), Vec::new()).unwrap();
         crate::workspace_backup::tests::move_live_to_fixture(&test.root);
         let preview = crate::workspace_backup::inspect(workspace_path.clone()).unwrap();

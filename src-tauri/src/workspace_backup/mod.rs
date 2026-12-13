@@ -1,17 +1,17 @@
 mod crypto;
 mod restore_preview;
 
-use crate::{operations, process, profile, profile_backup as backup, proxy, store};
+use crate::{extensions, operations, process, profile, profile_backup as backup, proxy, store};
 use anyhow::{ensure, Context, Result};
-use restore_preview::ArchiveResources;
+use restore_preview::ProfileReference;
 pub(crate) use restore_preview::RestorePreview;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-const EXTENSION: &str = "shardx-workspace";
+pub(crate) const EXTENSION: &str = "shardx-all-backup";
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 500_000;
 const DATA_LIMIT: u64 = 128 * 1024 * 1024 * 1024;
@@ -210,37 +210,11 @@ fn append_file<W: Write>(
     Ok(())
 }
 
-fn append_extensions<W: Write>(
-    archive: &mut tar::Builder<W>,
-    root: &Path,
-    directory: &Path,
-    size: &mut u64,
-    depth: usize,
-) -> Result<()> {
-    ensure!(
-        depth <= 128,
-        "Workspace extension nesting exceeds the limit"
-    );
-    for item in fs::read_dir(directory)? {
-        let source = item?.path();
-        let meta = path_metadata(&source)?.context("Extension disappeared during export")?;
-        if directory == root.join("extensions")
-            && source
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| crate::extensions::validate_id(name).is_err())
-        {
-            continue;
-        }
-        let name = backup::archive_relative_path(source.strip_prefix(root)?)?;
-        if meta.is_dir() {
-            append(archive, &name, true, 0, io::empty())?;
-            append_extensions(archive, root, &source, size, depth + 1)?;
-        } else {
-            append_file(archive, &source, &name, size)?;
-        }
-    }
-    Ok(())
+fn is_browser_extension(parts: &[&str]) -> bool {
+    matches!(
+        parts,
+        ["user-data", _, _, directory, ..] if directory.eq_ignore_ascii_case("Extensions")
+    )
 }
 
 fn idle() -> Result<()> {
@@ -257,20 +231,17 @@ fn idle() -> Result<()> {
     profile::recover_interrupted_operations_locked()
 }
 
-fn checked_file(path: &Path) -> Result<()> {
-    ensure!(
-        path.is_absolute()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case(EXTENSION)),
-        "Select a .shardx-workspace file"
-    );
-    Ok(())
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
 }
 
 pub(crate) fn export(path: PathBuf, folders: Vec<String>) -> Result<Summary> {
     let _activity = operations::activity();
-    checked_file(&path)?;
+    ensure!(
+        path.is_absolute() && has_extension(&path, EXTENSION),
+        "Choose a .shardx-all-backup destination"
+    );
     validate_folders(&folders)?;
     let root = store::config_root()?;
     let parent = path
@@ -287,7 +258,7 @@ pub(crate) fn export(path: PathBuf, folders: Vec<String>) -> Result<Summary> {
         "A file already exists at the backup destination"
     );
     let temporary = parent.join(format!(
-        ".shardx-workspace-{}.partial.{EXTENSION}",
+        ".shardx-all-backup-{}.partial.{EXTENSION}",
         uuid::Uuid::new_v4()
     ));
     let file = OpenOptions::new()
@@ -301,6 +272,7 @@ pub(crate) fn export(path: PathBuf, folders: Vec<String>) -> Result<Summary> {
         let _guard = process::lock_profile_resources()?;
         idle()?;
         let mut profiles = Vec::new();
+        let mut selected_extensions = BTreeSet::new();
         let profiles_dir = root.join("profiles");
         if directory_exists(&profiles_dir)? {
             for entry in fs::read_dir(profiles_dir)? {
@@ -316,6 +288,7 @@ pub(crate) fn export(path: PathBuf, folders: Vec<String>) -> Result<Summary> {
                     "Workspace profile filename and ID differ"
                 );
                 if !stored.meta.temporary {
+                    selected_extensions.extend(stored.meta.extensions);
                     profiles.push((stored.meta.id, bytes));
                 }
             }
@@ -384,19 +357,22 @@ pub(crate) fn export(path: PathBuf, folders: Vec<String>) -> Result<Summary> {
             order.len() as u64,
             order.as_slice(),
         )?;
-        let fingerprints = root.join("fingerprints");
-        if directory_exists(&fingerprints)? {
-            for entry in fs::read_dir(fingerprints)? {
-                let file = entry?.path();
-                if file.extension().is_some_and(|ext| ext == "json") {
-                    let name = backup::archive_relative_path(file.strip_prefix(&root)?)?;
-                    append_file(&mut archive, &file, &name, &mut data_size)?;
+        let library = root.join("extensions");
+        directory_exists(&library)?;
+        for id in selected_extensions {
+            extensions::validate_id(&id)?;
+            let source = library.join(&id);
+            if extensions::read_entry(&id, &source).is_ok() {
+                for file in extensions::tree_files(&source)? {
+                    let name = backup::archive_relative_path(&file)?;
+                    append_file(
+                        &mut archive,
+                        &source.join(file),
+                        &format!("extensions/{id}/{name}"),
+                        &mut data_size,
+                    )?;
                 }
             }
-        }
-        let extensions = root.join("extensions");
-        if directory_exists(&extensions)? {
-            append_extensions(&mut archive, &root, &extensions, &mut data_size, 0)?;
         }
         (summary, ids, reservation)
     };
@@ -414,6 +390,9 @@ pub(crate) fn export(path: PathBuf, folders: Vec<String>) -> Result<Summary> {
                     "{prefix}/{}",
                     backup::archive_relative_path(&item.relative)?
                 );
+                if is_browser_extension(&name.split('/').collect::<Vec<_>>()) {
+                    continue;
+                }
                 match item.kind {
                     backup::BackupEntryKind::Directory => {
                         append(&mut archive, &name, true, 0, io::empty())?
@@ -459,12 +438,21 @@ fn publish(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct Staging<'a> {
+    root: &'a Path,
+    include_workspace_data: bool,
+}
+
 fn inspect_archive(
     path: &Path,
-    stage: Option<&Path>,
+    stage: Option<Staging<'_>>,
     expected: Option<uuid::Uuid>,
-) -> Result<(Summary, ArchiveResources)> {
-    checked_file(path)?;
+) -> Result<(Summary, BTreeMap<String, Vec<ProfileReference>>)> {
+    ensure!(
+        path.is_absolute() && has_extension(path, EXTENSION),
+        "Select a .shardx-all-backup file"
+    );
     let meta = path_metadata(path)?.context("Workspace backup file does not exist")?;
     ensure!(
         meta.is_file() && meta.len() <= DATA_LIMIT + 4 * 1024 * 1024 * 1024,
@@ -476,7 +464,7 @@ fn inspect_archive(
     let mut profiles = HashMap::new();
     let mut users = HashSet::new();
     let mut proxy_ids = HashSet::new();
-    let mut resources = ArchiveResources::default();
+    let mut extension_references = BTreeMap::<String, Vec<ProfileReference>>::new();
     let mut bytes = 0u64;
     let mut entries = archive.entries()?;
     let mut first = entries
@@ -515,34 +503,16 @@ fn inspect_archive(
             bytes <= DATA_LIMIT,
             "Workspace backup exceeds the size limit"
         );
-        // Chromium also stores installed extension code inside browser profiles.
-        let browser_extension = matches!(
-            parts.as_slice(),
-            ["user-data", _, _, directory, ..] if directory.eq_ignore_ascii_case("Extensions")
-        );
-        if let ["user-data", profile_id, _, directory, id, ..] = parts.as_slice() {
-            if directory.eq_ignore_ascii_case("Extensions")
-                && crate::extensions::validate_id(id).is_ok()
-            {
-                resources
-                    .extensions
-                    .entry((*id).to_owned())
-                    .or_default()
-                    .browser_profiles
-                    .insert((*profile_id).to_owned());
-            }
-        }
-        // Only workspace data is eligible for staging and publication.
+        // Authenticate legacy templates and browser-installed extension files without staging them.
         let target = stage
-            .filter(|_| {
-                !browser_extension
-                    && (TOP_FILES.contains(&name.as_str())
-                        || RESTORED_DIRECTORIES.contains(&parts[0]))
+            .filter(|stage| {
+                parts[0] == "extensions"
+                    || (stage.include_workspace_data
+                        && !is_browser_extension(&parts)
+                        && (TOP_FILES.contains(&name.as_str())
+                            || RESTORED_DIRECTORIES.contains(&parts[0])))
             })
-            .map(|root| root.join(&name));
-        if let ["extensions", id, ..] = parts.as_slice() {
-            resources.extensions.entry((*id).to_owned()).or_default();
-        }
+            .map(|stage| stage.root.join(&name));
         if let ["user-data", id, ..] = parts.as_slice() {
             users.insert((*id).to_owned());
         }
@@ -560,11 +530,7 @@ fn inspect_archive(
                 Ok(OpenOptions::new().write(true).create_new(true).open(path)?)
             })
             .transpose()?;
-        if parts[0] == "profiles"
-            || TOP_FILES.contains(&name.as_str())
-            || parts[0] == "fingerprints"
-            || matches!(parts.as_slice(), ["extensions", _, "manifest.json"])
-        {
+        if parts[0] == "profiles" || TOP_FILES.contains(&name.as_str()) {
             let content = read_metadata(&mut entry, length)?;
             match parts.as_slice() {
                 ["profiles", file] => {
@@ -575,32 +541,21 @@ fn inspect_archive(
                         "Invalid workspace profile ID"
                     );
                     profile::validate_profile_id(&stored.meta.id)?;
+                    let reference = ProfileReference::new(&stored);
                     let mut selected = HashSet::new();
                     for id in &stored.meta.extensions {
-                        crate::extensions::validate_id(id)?;
+                        extensions::validate_id(id)?;
                         ensure!(selected.insert(id), "Duplicate extension selection");
-                        resources.extensions.entry(id.clone()).or_default().profiles += 1;
+                        extension_references
+                            .entry(id.clone())
+                            .or_default()
+                            .push(reference.clone());
                     }
                     profiles.insert(stored.meta.id, stored.meta.proxy_id);
                 }
                 ["proxies.json"] => {
                     for id in proxy::validate_workspace_proxy_data(&content)? {
                         ensure!(proxy_ids.insert(id), "Duplicate workspace proxy ID");
-                    }
-                }
-                ["fingerprints", file] => {
-                    resources
-                        .templates
-                        .insert((*file).to_owned(), serde_json::from_slice(&content)?);
-                }
-                ["extensions", id, "manifest.json"] => {
-                    let extension = resources
-                        .extensions
-                        .get_mut(*id)
-                        .expect("extension entry recorded");
-                    if let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&content) {
-                        extension.name = manifest["name"].as_str().map(str::to_owned);
-                        extension.version = manifest["version"].as_str().map(str::to_owned);
                     }
                 }
                 _ => {
@@ -646,7 +601,7 @@ fn inspect_archive(
             && profiles.values().flatten().all(|id| proxy_ids.contains(id)),
         "Workspace contains unresolved browser data or proxy bindings"
     );
-    Ok((summary, resources))
+    Ok((summary, extension_references))
 }
 
 fn empty_workspace(root: &Path) -> Result<()> {
@@ -687,21 +642,6 @@ fn empty_workspace(root: &Path) -> Result<()> {
                 && path_metadata(&store::backup_path(&path)?)?.is_none(),
             "{message}"
         );
-    }
-    let extensions = root.join("extensions");
-    if directory_exists(&extensions)? {
-        for entry in fs::read_dir(extensions)? {
-            let name = entry?.file_name();
-            if let Some(id) = name
-                .to_str()
-                .filter(|id| crate::extensions::validate_id(id).is_ok())
-            {
-                ensure!(
-                    crate::extension_sync::default_label(id).is_some(),
-                    "Restore requires an empty workspace (manually imported extensions already exist)"
-                );
-            }
-        }
     }
     Ok(())
 }
@@ -774,11 +714,18 @@ pub(crate) fn inspect(path: PathBuf) -> Result<RestorePreview> {
         idle()?;
         empty_workspace(&root)?;
     }
-    let (summary, resources) = inspect_archive(&path, None, None)?;
+    let stage = root.join(format!("workspace-restore-{}.tmp", uuid::Uuid::new_v4()));
+    create_private_stage(&stage)?;
+    let _scratch = Scratch(stage.clone());
+    let staging = Staging {
+        root: &stage,
+        include_workspace_data: false,
+    };
+    let (summary, extension_references) = inspect_archive(&path, Some(staging), None)?;
     let _guard = process::lock_profile_resources()?;
     idle()?;
     empty_workspace(&root)?;
-    RestorePreview::build(summary, resources, &root)
+    RestorePreview::build(summary, extension_references, &root, &stage)
 }
 
 pub(crate) fn restore(path: PathBuf, id: uuid::Uuid, confirmation: &str) -> Result<Summary> {
@@ -792,17 +739,22 @@ pub(crate) fn restore(path: PathBuf, id: uuid::Uuid, confirmation: &str) -> Resu
     let stage = root.join(format!("workspace-restore-{}.tmp", uuid::Uuid::new_v4()));
     create_private_stage(&stage)?;
     let scratch = Scratch(stage.clone());
-    let (summary, resources) = inspect_archive(&path, Some(&stage), Some(id))?;
+    let staging = Staging {
+        root: &stage,
+        include_workspace_data: true,
+    };
+    let (summary, extension_references) = inspect_archive(&path, Some(staging), Some(id))?;
     let _guard = process::lock_profile_resources()?;
     idle()?;
     empty_workspace(&root)?;
-    let preview = RestorePreview::build(summary, resources, &root)?;
+    let preview = RestorePreview::build(summary, extension_references, &root, &stage)?;
     ensure!(
         preview.confirmation == confirmation,
         "The restore preview changed after confirmation; select the backup again"
     );
     preview.remove_unavailable_extension_selections(&stage)?;
-    let mut moves = Vec::new();
+    let mut moves = preview.extension_moves(&root, &stage);
+    let installed_extensions = !moves.is_empty();
     let mut add = |from: PathBuf, to: PathBuf| moves.push(profile::FileMove { from, to });
     for name in TOP_FILES {
         let from = stage.join(name);
@@ -831,6 +783,9 @@ pub(crate) fn restore(path: PathBuf, id: uuid::Uuid, confirmation: &str) -> Resu
     for kind in ["profiles", "proxies"] {
         crate::notify_store_changed(kind);
     }
+    if installed_extensions {
+        crate::notify_store_changed("extensions");
+    }
     Ok(preview.summary)
 }
 
@@ -839,7 +794,7 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    fn fixture() -> (store::TestStore, PathBuf) {
+    fn fixture() -> (store::TestStore, PathBuf, String) {
         let test = store::TestStore::new();
         let root = &test.root;
         let bound = proxy::upsert_dedup(
@@ -860,10 +815,8 @@ pub(crate) mod tests {
         let mut profile: profile::StoredProfile = serde_json::from_value(json!({
             "_meta":{"id":"workspace-profile","proxy_id":bound.id,"folder":"Work"},"name":"Workspace"
         })).unwrap();
-        profile
-            .meta
-            .extensions
-            .push("abcdefghijklmnopabcdefghijklmnop".into());
+        let extension = extensions::tests::fixture(&root.join("extension-source"));
+        profile.meta.extensions.push(extension.id.clone());
         profile::save_raw(&mut profile).unwrap();
         let data = root.join("user-data/workspace-profile");
         fs::create_dir_all(data.join("Default/Network")).unwrap();
@@ -885,9 +838,6 @@ pub(crate) mod tests {
         let extension_settings = data.join("Default/Local Extension Settings");
         fs::create_dir_all(&extension_settings).unwrap();
         fs::write(extension_settings.join("preferences"), b"user settings").unwrap();
-        let extension = root.join("extensions/abcdefghijklmnopabcdefghijklmnop");
-        fs::create_dir_all(&extension).unwrap();
-        fs::write(extension.join("worker.js"), b"// extension fixture").unwrap();
         fs::create_dir_all(root.join("fingerprints")).unwrap();
         fs::write(root.join("fingerprints/library-entry.json"), b"{}").unwrap();
         fs::write(
@@ -901,8 +851,8 @@ pub(crate) mod tests {
         let path = root
             .parent()
             .unwrap()
-            .join(format!("{}.shardx-workspace", uuid::Uuid::new_v4()));
-        (test, path)
+            .join(format!("{}.{EXTENSION}", uuid::Uuid::new_v4()));
+        (test, path, extension.id)
     }
 
     pub(crate) fn move_live_to_fixture(root: &Path) {
@@ -922,9 +872,14 @@ pub(crate) mod tests {
 
     #[test]
     fn restores_ids_order_credentials_and_login_files_without_caches() {
-        let (test, path) = fixture();
+        let (test, path, extension_id) = fixture();
         let _file = Scratch(path.clone());
         let source = profile::load_raw("workspace-profile").unwrap();
+        let unbound_package = test
+            .root
+            .join("extensions/abcdefghijklmnopabcdefghijklmnop");
+        fs::create_dir_all(&unbound_package).unwrap();
+        fs::write(unbound_package.join("worker.js"), b"unused library file").unwrap();
         let summary = export(path.clone(), vec!["Empty folder".into()]).unwrap();
         assert_eq!((summary.profiles, summary.proxies), (1, 2));
         assert!(export(path.clone(), Vec::new())
@@ -944,6 +899,18 @@ pub(crate) mod tests {
         assert!(!bytes
             .windows(b"fixture-persistent-login".len())
             .any(|s| s == b"fixture-persistent-login"));
+        let mut archive = tar::Archive::new(crypto::Decrypt::new(bytes.as_slice()).unwrap());
+        let paths: Vec<_> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().into_owned())
+            .collect();
+        assert!(paths.contains(&PathBuf::from(format!(
+            "extensions/{extension_id}/manifest.json"
+        ))));
+        assert!(paths.iter().all(|path| !path.starts_with("fingerprints")
+            && !path.starts_with("extensions/abcdefghijklmnopabcdefghijklmnop")
+            && !path.starts_with("user-data/workspace-profile/Default/Extensions")));
         move_live_to_fixture(&test.root);
         let trash = test.root.join("trash/retained-entry");
         fs::create_dir_all(&trash).unwrap();
@@ -951,8 +918,8 @@ pub(crate) mod tests {
         let preview = inspect(path.clone()).unwrap();
         assert_eq!(preview.summary, summary);
         let details = serde_json::to_value(&preview).unwrap();
-        assert_eq!(details["extensions"][0]["affectedProfiles"], 1);
-        assert_eq!(details["extensions"][0]["browserProfiles"], 1);
+        assert_eq!(details["extensions"][0]["action"], "install");
+        assert_eq!(details["extensions"][0]["profiles"][0]["name"], "Workspace");
         assert!(!test.root.join("profiles").exists());
         assert_eq!(
             restore(path, summary.id, &preview.confirmation).unwrap(),
@@ -961,7 +928,8 @@ pub(crate) mod tests {
         let restored = profile::load_raw("workspace-profile").unwrap();
         assert_eq!(restored.meta.folder, "Work");
         assert_eq!(restored.config, source.config);
-        assert!(restored.meta.extensions.is_empty());
+        assert_eq!(restored.meta.extensions, [extension_id]);
+        assert!(extensions::load_paths(&restored.meta.extensions).is_ok());
         assert_eq!(fs::read(trash.join("profile.json")).unwrap(), b"retained");
         let list = proxy::list().unwrap();
         assert_eq!(list.len(), 2);
@@ -1002,8 +970,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn captures_default_order_and_keeps_local_templates_after_preview() {
-        let (test, path) = fixture();
+    fn captures_default_order_and_prefers_installed_extension_after_preview_changes() {
+        let (test, path, extension_id) = fixture();
         let _file = Scratch(path.clone());
         fs::remove_file(test.root.join("display-order.json")).unwrap();
         let mut second: profile::StoredProfile = serde_json::from_value(json!({
@@ -1018,15 +986,29 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         let wanted = ids(profile::list_all().unwrap());
-        let missing = test.root.join("fingerprints/backup-only.json");
-        fs::write(&missing, br#"{"name":"Backup-only template"}"#).unwrap();
         let summary = export(path.clone(), Vec::new()).unwrap();
-        fs::remove_file(&missing).unwrap();
         move_live_to_fixture(&test.root);
         let preview = inspect(path.clone()).unwrap();
         assert_eq!(preview.summary, summary);
         let fingerprint_file = test.root.join("fingerprints/library-entry.json");
         fs::write(&fingerprint_file, b"{\"name\":\"conflicting\"}").unwrap();
+        let library = test.root.join("extensions");
+        let installed = library.join(&extension_id);
+        extensions::copy_tree(
+            &test
+                .root
+                .join("prior-workspace/extensions")
+                .join(&extension_id),
+            &installed,
+        )
+        .unwrap();
+        let manifest_path = installed.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["version"] = json!("2.0");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(installed.join("worker.js"), b"newer local worker").unwrap();
+        let manifest_bytes = fs::read(&manifest_path).unwrap();
         assert!(restore(path.clone(), summary.id, &preview.confirmation)
             .unwrap_err()
             .to_string()
@@ -1039,18 +1021,14 @@ pub(crate) mod tests {
         );
         let preview = inspect(path.clone()).unwrap();
         let json = serde_json::to_value(&preview).unwrap();
-        assert_eq!(json["templateDifferences"][0]["file"], "library-entry.json");
-        assert_eq!(json["templateDifferences"][0]["fields"][0]["path"], "/name");
-        assert_eq!(
-            json["templateDifferences"][0]["fields"][0]["local"],
-            "conflicting"
-        );
-        assert!(json["templateDifferences"][0]["fields"][0]
-            .get("backup")
-            .is_none());
-        assert_eq!(json["skippedTemplates"][0]["name"], "Backup-only template");
+        assert_eq!(json["extensions"][0]["action"], "local");
+        assert_eq!(json["extensions"][0]["version"], "2.0");
         restore(path, summary.id, &preview.confirmation).unwrap();
-        assert!(!missing.exists());
+        assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
+        assert_eq!(
+            fs::read(installed.join("worker.js")).unwrap(),
+            b"newer local worker"
+        );
         assert_eq!(
             fs::read(&fingerprint_file).unwrap(),
             b"{\"name\":\"conflicting\"}"
@@ -1062,8 +1040,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn disables_unusable_extensions_without_overwriting_the_local_library() {
+        let (test, path, extension_id) = fixture();
+        let _file = Scratch(path.clone());
+        let mut profile = profile::load_raw("workspace-profile").unwrap();
+        profile
+            .meta
+            .extensions
+            .push("abcdefghijklmnopabcdefghijklmnop".into());
+        profile::save_raw(&mut profile).unwrap();
+        let summary = export(path.clone(), Vec::new()).unwrap();
+        move_live_to_fixture(&test.root);
+        let damaged = test.root.join("extensions").join(&extension_id);
+        fs::create_dir_all(&damaged).unwrap();
+        fs::write(damaged.join("manifest.json"), b"invalid local manifest").unwrap();
+        let preview = inspect(path.clone()).unwrap();
+        let details = serde_json::to_value(&preview).unwrap();
+        let choices = details["extensions"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        assert!(choices.iter().all(|choice| choice["action"] == "disable"));
+        assert!(
+            choices
+                .iter()
+                .any(|choice| choice["reason"]
+                    == "The installed extension is damaged or unsupported.")
+        );
+        assert!(choices.iter().any(|choice| choice["reason"]
+            == "The extension is missing locally and the backup contains no package for it."));
+        restore(path, summary.id, &preview.confirmation).unwrap();
+        let restored = profile::load_raw("workspace-profile").unwrap();
+        assert!(restored.meta.extensions.is_empty());
+        assert_eq!(
+            fs::read(damaged.join("manifest.json")).unwrap(),
+            b"invalid local manifest"
+        );
+    }
+
+    #[test]
     fn rejects_changed_or_tampered_backup_before_publishing() {
-        let (test, path) = fixture();
+        let (test, path, _) = fixture();
         let _file = Scratch(path.clone());
         let summary = export(path.clone(), Vec::new()).unwrap();
         move_live_to_fixture(&test.root);

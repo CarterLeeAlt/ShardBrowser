@@ -1,67 +1,47 @@
 use super::{directory_exists, metadata_file, Summary};
-use crate::{extension_sync, extensions, profile};
+use crate::{extension_sync, extensions, profile, profile_backup};
 use anyhow::Result;
 use serde::Serialize;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::{fs, path::Path};
+use std::collections::{BTreeMap, HashSet};
+use std::{fs, io, path::Path};
 
-#[derive(Default)]
-pub(super) struct ArchiveResources {
-    pub templates: BTreeMap<String, Value>,
-    pub extensions: BTreeMap<String, ArchiveExtension>,
-}
-
-#[derive(Default)]
-pub(super) struct ArchiveExtension {
-    pub name: Option<String>,
-    pub version: Option<String>,
-    pub profiles: usize,
-    pub browser_profiles: HashSet<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Template {
+#[derive(Clone, Serialize)]
+pub(super) struct ProfileReference {
+    id: String,
     name: String,
-    file: String,
+}
+
+impl ProfileReference {
+    pub(super) fn new(stored: &profile::StoredProfile) -> Self {
+        Self {
+            id: stored.meta.id.clone(),
+            name: stored
+                .config
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&stored.meta.id)
+                .to_owned(),
+        }
+    }
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TemplateDifference {
-    #[serde(flatten)]
-    template: Template,
-    fields: Vec<FieldDifference>,
+#[serde(tag = "action", rename_all = "camelCase")]
+enum ExtensionAction {
+    Local { version: String },
+    Install { version: String },
+    Disable { reason: &'static str },
 }
 
 #[derive(Serialize)]
-struct FieldDifference {
-    path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    backup: Option<Value>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ExtensionChoice {
     id: String,
     name: String,
-    local_version: Option<String>,
-    backup_version: Option<String>,
-    affected_profiles: usize,
-    browser_profiles: usize,
-}
-
-#[derive(Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ResourceChoices {
-    template_differences: Vec<TemplateDifference>,
-    skipped_templates: Vec<Template>,
-    extensions: Vec<ExtensionChoice>,
+    profiles: Vec<ProfileReference>,
+    #[serde(flatten)]
+    action: ExtensionAction,
 }
 
 #[derive(Serialize)]
@@ -69,89 +49,86 @@ struct ResourceChoices {
 pub(crate) struct RestorePreview {
     #[serde(flatten)]
     pub summary: Summary,
-    #[serde(flatten)]
-    resources: ResourceChoices,
+    extensions: Vec<ExtensionChoice>,
     pub confirmation: String,
 }
 
 impl RestorePreview {
-    pub(super) fn build(summary: Summary, archive: ArchiveResources, root: &Path) -> Result<Self> {
-        let mut resources = ResourceChoices::default();
-        let templates = root.join("fingerprints");
-        directory_exists(&templates)?;
-        for (file, archived) in archive.templates {
-            let path = templates.join(&file);
-            let local = super::path_metadata(&path)?
-                .map(|_| -> Result<Value> { Ok(serde_json::from_slice(&metadata_file(&path)?)?) })
-                .transpose()?;
-            let name = local
-                .as_ref()
-                .and_then(template_name)
-                .or_else(|| template_name(&archived));
-            let template = Template {
-                name: name
-                    .unwrap_or_else(|| file.trim_end_matches(".json"))
-                    .to_owned(),
-                file,
-            };
-            if let Some(local) = local {
-                let mut fields = Vec::new();
-                compare_fields("", Some(&local), Some(&archived), &mut fields);
-                if !fields.is_empty() {
-                    resources
-                        .template_differences
-                        .push(TemplateDifference { template, fields });
-                }
-            } else {
-                resources.skipped_templates.push(template);
-            }
+    pub(super) fn build(
+        summary: Summary,
+        references: BTreeMap<String, Vec<ProfileReference>>,
+        root: &Path,
+        stage: &Path,
+    ) -> Result<Self> {
+        let library = root.join("extensions");
+        if !references.is_empty() {
+            directory_exists(&library)?;
         }
-        for (id, archived) in archive.extensions {
-            let path = root.join("extensions").join(&id);
-            let local = if directory_exists(&path)? {
-                extensions::read_entry(&id, &path).ok()
-            } else {
-                None
+        let mut extensions = Vec::with_capacity(references.len());
+        for (id, mut profiles) in references {
+            profiles.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
+            let (entry, action) = match read_package(&id, &library.join(&id))? {
+                Package::Valid(entry) => {
+                    let action = ExtensionAction::Local { version: entry.version.clone() };
+                    (Some(entry), action)
+                }
+                Package::Invalid => (None, ExtensionAction::Disable {
+                    reason: "The installed extension is damaged or unsupported.",
+                }),
+                Package::Missing => match read_package(&id, &stage.join("extensions").join(&id))? {
+                    Package::Valid(entry) => {
+                        let action = ExtensionAction::Install { version: entry.version.clone() };
+                        (Some(entry), action)
+                    }
+                    Package::Invalid => (None, ExtensionAction::Disable {
+                        reason: "The extension package in the backup is damaged or unsupported.",
+                    }),
+                    Package::Missing => (None, ExtensionAction::Disable {
+                        reason: "The extension is missing locally and the backup contains no package for it.",
+                    }),
+                },
             };
-            let name = local
+            let name = entry
                 .as_ref()
                 .map(|entry| entry.name.as_str())
-                .filter(|name| !name.is_empty())
+                .filter(|name| !name.is_empty() && !name.starts_with("__MSG_"))
                 .or_else(|| extension_sync::default_label(&id))
-                .or_else(|| {
-                    archived
-                        .name
-                        .as_deref()
-                        .filter(|name| !name.is_empty() && !name.starts_with("__MSG_"))
-                })
                 .unwrap_or(&id)
                 .to_owned();
-            resources.extensions.push(ExtensionChoice {
+            extensions.push(ExtensionChoice {
                 id,
                 name,
-                local_version: local.map(|entry| entry.version),
-                backup_version: archived.version,
-                affected_profiles: archived.profiles,
-                browser_profiles: archived.browser_profiles.len(),
+                profiles,
+                action,
             });
         }
         let confirmation = format!(
             "{:x}",
-            Sha256::digest(serde_json::to_vec(&(&summary, &resources))?)
+            Sha256::digest(serde_json::to_vec(&(&summary, &extensions))?)
         );
         Ok(Self {
             summary,
-            resources,
+            extensions,
             confirmation,
         })
     }
 
+    pub(super) fn extension_moves(&self, root: &Path, stage: &Path) -> Vec<profile::FileMove> {
+        self.extensions
+            .iter()
+            .filter(|entry| matches!(entry.action, ExtensionAction::Install { .. }))
+            .map(|entry| profile::FileMove {
+                from: stage.join("extensions").join(&entry.id),
+                to: root.join("extensions").join(&entry.id),
+            })
+            .collect()
+    }
+
     pub(super) fn remove_unavailable_extension_selections(&self, stage: &Path) -> Result<()> {
         let unavailable: HashSet<&str> = self
-            .resources
             .extensions
             .iter()
-            .filter(|entry| entry.local_version.is_none() && entry.affected_profiles > 0)
+            .filter(|entry| matches!(entry.action, ExtensionAction::Disable { .. }))
             .map(|entry| entry.id.as_str())
             .collect();
         if unavailable.is_empty() {
@@ -174,39 +151,22 @@ impl RestorePreview {
     }
 }
 
-fn template_name(value: &Value) -> Option<&str> {
-    value["label"]
-        .as_str()
-        .or_else(|| value["name"].as_str())
-        .filter(|name| !name.is_empty())
+enum Package {
+    Missing,
+    Invalid,
+    Valid(extensions::ExtensionEntry),
 }
 
-fn compare_fields(
-    path: &str,
-    local: Option<&Value>,
-    backup: Option<&Value>,
-    differences: &mut Vec<FieldDifference>,
-) {
-    if local == backup {
-        return;
+fn read_package(id: &str, path: &Path) -> Result<Package> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Package::Missing),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_dir() || profile_backup::is_link_or_reparse_point(&metadata) {
+        return Ok(Package::Invalid);
     }
-    if let (Some(Value::Object(local)), Some(Value::Object(backup))) = (local, backup) {
-        let keys: BTreeSet<_> = local.keys().chain(backup.keys()).collect();
-        for key in keys {
-            // JSON Pointer identifies field names containing dots, slashes or tildes.
-            let component = key.replace('~', "~0").replace('/', "~1");
-            compare_fields(
-                &format!("{path}/{component}"),
-                local.get(key),
-                backup.get(key),
-                differences,
-            );
-        }
-    } else {
-        differences.push(FieldDifference {
-            path: path.to_owned(),
-            local: local.cloned(),
-            backup: backup.cloned(),
-        });
-    }
+    // Validate the tree before reading a manifest or its localization files.
+    let package = extensions::tree_files(path).and_then(|_| extensions::read_entry(id, path));
+    Ok(package.map_or(Package::Invalid, Package::Valid))
 }

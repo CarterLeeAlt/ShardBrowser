@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -2177,6 +2178,8 @@ function InlineEditor({
   busy: boolean;
 }) {
   const f = draft;
+  const [extensionsOpen, setExtensionsOpen] = useState(false);
+  const extensionPickerId = useId();
   const u = <K extends keyof ProfileForm>(k: K, v: ProfileForm[K]) => setDraft({ ...f, [k]: v });
   const draftRef = useRef(f);
   draftRef.current = f;
@@ -2506,8 +2509,17 @@ function InlineEditor({
           </label>
         </div>
       </div>
-      {f.id && <ExtensionPicker value={f.extensions} onChange={(ids) => u("extensions", ids)} />}
+      {f.id && <div id={extensionPickerId} hidden={!extensionsOpen}>
+        {extensionsOpen && <ExtensionPicker value={f.extensions} onChange={(ids) => u("extensions", ids)} />}
+      </div>}
       <div className="ie-foot">
+        {f.id && <button
+          className="btn-ghost ie-manage-extensions"
+          type="button"
+          aria-expanded={extensionsOpen}
+          aria-controls={extensionPickerId}
+          onClick={() => setExtensionsOpen((open) => !open)}
+        >{tr("Manage extensions")}</button>}
         <button className="btn-ghost" onClick={onCancel}>{tr("Cancel")}</button>
         <button className="btn-primary" onClick={onSave} disabled={nameError != null} title={nameError ?? undefined}>
           {f.id ? <Save /> : <Plus />} {busy ? tr("Saving…") : f.id ? tr("Save changes") : tr("Create profile")}

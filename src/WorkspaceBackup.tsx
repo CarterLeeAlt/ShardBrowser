@@ -6,7 +6,7 @@ import { tr } from "./i18n";
 
 const FOLDERS_KEY = "shardx-folders";
 const FOLDERS_CHANGED = "shardx-folders-changed";
-const EXTENSION = "shardx-workspace";
+const EXTENSION = "shardx-all-backup";
 
 function readWorkspaceFolders(): string[] {
   try {
@@ -37,14 +37,12 @@ export function useWorkspaceFolders() {
 }
 
 type Summary = { id: string; profiles: number; proxies: number; folders: string[] };
-type Template = { name: string; file: string };
-type FieldDifference = { path: string; local?: unknown; backup?: unknown };
-type TemplateDifference = Template & { fields: FieldDifference[] };
-type ExtensionChoice = { id: string; name: string; localVersion: string | null; backupVersion: string | null; affectedProfiles: number; browserProfiles: number };
+type ExtensionChoice = { id: string; name: string; profiles: { id: string; name: string }[] } & (
+  | { action: "local" | "install"; version: string }
+  | { action: "disable"; reason: string }
+);
 type RestorePreview = Summary & {
   confirmation: string;
-  templateDifferences: TemplateDifference[];
-  skippedTemplates: Template[];
   extensions: ExtensionChoice[];
 };
 
@@ -94,67 +92,24 @@ export function useWorkspaceBackup(confirm: (preview: RestorePreview) => Promise
   return { run, status, result };
 }
 
-function formatField(value: unknown) {
-  return value === undefined ? tr("Field is absent") : JSON.stringify(value, null, 2);
-}
-
 export function WorkspaceRestoreDetails({ preview }: { preview: RestorePreview }) {
-  const [query, setQuery] = useState("");
-  const search = query.trim().toLowerCase();
-  const matches = ({ name, file }: Template) => name.toLowerCase().includes(search) || file.toLowerCase().includes(search);
-  const differences = preview.templateDifferences.filter(matches);
-  const skipped = preview.skippedTemplates.filter(matches);
-  const hasTemplateDetails = preview.templateDifferences.length > 0 || preview.skippedTemplates.length > 0;
   return <div className="workspace-restore-preview">
     <p>{tr("The template library will use the templates already installed on this computer.")}</p>
-    {hasTemplateDetails && <>
-      {preview.templateDifferences.length > 0 && <p>{tr("{0} templates differ. The local versions will be used.", preview.templateDifferences.length)}</p>}
-      {preview.skippedTemplates.length > 0 && <p>{tr("{0} templates are only in the backup and will be skipped.", preview.skippedTemplates.length)}</p>}
-      <details className="workspace-restore-details">
-        <summary>{tr("View template differences and skipped templates")}</summary>
-        <label>{tr("Search by template name or file name")}
-          <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
-        </label>
-        {differences.length > 0 && <>
-          <h3>{tr("Templates with differences")}</h3>
-          {differences.map((template) => <details key={template.file} className="workspace-restore-entry">
-            <summary><strong>{template.name}</strong> <code>{template.file}</code> <span className="muted">· {tr("{0} differing fields", template.fields.length)}</span></summary>
-            <div className="workspace-template-fields">
-              {template.fields.map((field) => <div key={field.path} className="workspace-template-field">
-                <code>{field.path || tr("Entire template")}</code>
-                <div className="workspace-template-values">
-                  <div><strong>{tr("Local value")}</strong><pre>{formatField(field.local)}</pre></div>
-                  <div><strong>{tr("Backup value")}</strong><pre>{formatField(field.backup)}</pre></div>
-                </div>
-              </div>)}
-            </div>
-          </details>)}
-        </>}
-        {skipped.length > 0 && <>
-          <h3>{tr("Skipped templates")}</h3>
-          <ul>{skipped.map((template) => <li key={template.file}>
-            <strong>{template.name}</strong> <code>{template.file}</code>
-            <div className="muted">{tr("This template is missing from the local library.")}</div>
-          </li>)}</ul>
-        </>}
-        {differences.length === 0 && skipped.length === 0 && <p role="status">{tr("No templates match the search.")}</p>}
-      </details>
-    </>}
     {preview.extensions.length > 0 && <details className="workspace-restore-details"
-      open={preview.extensions.some((extension) => extension.browserProfiles > 0 || (extension.localVersion === null && extension.affectedProfiles > 0)) || undefined}>
+      open={preview.extensions.some((extension) => extension.action !== "local") || undefined}>
       <summary>{tr("Extensions on this computer")}</summary>
       <ul>{preview.extensions.map((extension) => <li key={extension.id}>
-        <strong>{extension.name}</strong> <code>{extension.id}</code>
+        <strong>{extension.name}</strong> {extension.name !== extension.id && <code>{extension.id}</code>}
         <div className="muted">
-          {extension.localVersion !== null
-            ? tr("Using local version {0}.", extension.localVersion)
-            : tr("Skipped because this extension is unavailable in the local library.")}
-          {extension.backupVersion && <> {tr("Backup version {0}.", extension.backupVersion)}</>}
+          {extension.action === "disable"
+            ? <>{tr("Disabled after restore.")} {tr(extension.reason)}</>
+            : extension.action === "local"
+              ? tr("Using local version {0}.", extension.version)
+              : tr("Installing version {0} from the backup.", extension.version)}
         </div>
-        {extension.localVersion === null && extension.affectedProfiles > 0 &&
-          <div>{tr("{0} restored profiles will have this extension disabled.", extension.affectedProfiles)}</div>}
-        {extension.browserProfiles > 0 &&
-          <div>{tr("Skipped the copy installed inside {0} browser profiles.", extension.browserProfiles)}</div>}
+        {extension.action === "disable" && <div>
+          {tr("Affected profiles ({0})", extension.profiles.length)} · {extension.profiles.map((profile) => profile.name).join("、")}
+        </div>}
       </li>)}</ul>
     </details>}
   </div>;
