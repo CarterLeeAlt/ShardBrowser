@@ -38,6 +38,19 @@ pub(crate) struct RestoreResult {
     pub blocked_profiles: usize,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub(crate) enum RestoreOutcome {
+    PreviewChanged {
+        preview: RestorePreview,
+    },
+    Restored {
+        result: RestoreResult,
+        #[serde(skip)]
+        proxy_ids: HashSet<String>,
+    },
+}
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -735,14 +748,16 @@ fn create_private_stage(path: &Path) -> Result<()> {
     result.context("Cannot create private restore staging")
 }
 
+pub(crate) fn check_restore_destination(root: &Path) -> Result<()> {
+    let _guard = process::lock_profile_resources()?;
+    idle()?;
+    empty_workspace(root)
+}
+
 pub(crate) fn inspect(path: PathBuf) -> Result<RestorePreview> {
     let _activity = operations::activity();
     let root = store::config_root()?;
-    {
-        let _guard = process::lock_profile_resources()?;
-        idle()?;
-        empty_workspace(&root)?;
-    }
+    check_restore_destination(&root)?;
     let stage = root.join(format!("workspace-restore-{}.tmp", uuid::Uuid::new_v4()));
     create_private_stage(&stage)?;
     let _scratch = Scratch(stage.clone());
@@ -757,18 +772,10 @@ pub(crate) fn inspect(path: PathBuf) -> Result<RestorePreview> {
     RestorePreview::build(contents, &root, &stage)
 }
 
-pub(crate) fn restore(
-    path: PathBuf,
-    id: uuid::Uuid,
-    confirmation: &str,
-) -> Result<(RestoreResult, HashSet<String>)> {
+pub(crate) fn restore(path: PathBuf, id: uuid::Uuid, confirmation: &str) -> Result<RestoreOutcome> {
     let _activity = operations::activity();
     let root = store::config_root()?;
-    {
-        let _guard = process::lock_profile_resources()?;
-        idle()?;
-        empty_workspace(&root)?;
-    }
+    check_restore_destination(&root)?;
     let stage = root.join(format!("workspace-restore-{}.tmp", uuid::Uuid::new_v4()));
     create_private_stage(&stage)?;
     let scratch = Scratch(stage.clone());
@@ -781,10 +788,9 @@ pub(crate) fn restore(
     idle()?;
     empty_workspace(&root)?;
     let preview = RestorePreview::build(contents, &root, &stage)?;
-    ensure!(
-        preview.confirmation == confirmation,
-        "The restore preview changed after confirmation; select the backup again"
-    );
+    if preview.confirmation != confirmation {
+        return Ok(RestoreOutcome::PreviewChanged { preview });
+    }
     let staged_proxies = stage.join("proxies.json");
     let restored_proxy_ids = if staged_proxies.exists() {
         proxy::renew_restored_connections(&staged_proxies)?
@@ -825,13 +831,13 @@ pub(crate) fn restore(
     if installed_extensions {
         crate::notify_store_changed("extensions");
     }
-    Ok((
-        RestoreResult {
+    Ok(RestoreOutcome::Restored {
+        result: RestoreResult {
             blocked_profiles: preview.login_warnings.len(),
             summary: preview.summary,
         },
-        restored_proxy_ids,
-    ))
+        proxy_ids: restored_proxy_ids,
+    })
 }
 
 #[cfg(test)]
@@ -962,7 +968,11 @@ pub(crate) mod tests {
         );
         assert!(!test.root.join("user-data").exists());
 
-        let (result, _) = restore(path, summary.id, &preview.confirmation).unwrap();
+        let RestoreOutcome::Restored { result, .. } =
+            restore(path, summary.id, &preview.confirmation).unwrap()
+        else {
+            panic!("The key warnings should be stable between preview and restore");
+        };
         assert_eq!(result.summary.profiles, 2);
         assert_eq!(result.blocked_profiles, 1);
         assert_eq!(
@@ -977,6 +987,12 @@ pub(crate) mod tests {
             portable_login::prepare_launch("workspace-profile", false)
                 .unwrap_err()
                 .to_string(),
+            details["loginWarnings"][0]["reason"].as_str().unwrap()
+        );
+        let blockers = portable_login::launch_blockers(&test.root, &profile::list_all().unwrap());
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(
+            blockers["workspace-profile"],
             details["loginWarnings"][0]["reason"].as_str().unwrap()
         );
         portable_login::prepare_launch("readable-browser", false).unwrap();
@@ -1038,8 +1054,13 @@ pub(crate) mod tests {
         assert_eq!(details["extensions"][0]["action"], "install");
         assert_eq!(details["extensions"][0]["profiles"][0]["name"], "Workspace");
         assert!(!test.root.join("profiles").exists());
-        let (restored_summary, restored_proxy_ids) =
-            restore(path, summary.id, &preview.confirmation).unwrap();
+        let RestoreOutcome::Restored {
+            result: restored_summary,
+            proxy_ids: restored_proxy_ids,
+        } = restore(path, summary.id, &preview.confirmation).unwrap()
+        else {
+            panic!("Expected restore to complete");
+        };
         assert_eq!(restored_summary.summary, summary);
         assert_eq!(restored_summary.blocked_profiles, 0);
         assert_eq!(
@@ -1133,21 +1154,24 @@ pub(crate) mod tests {
         fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         fs::write(installed.join("worker.js"), b"newer local worker").unwrap();
         let manifest_bytes = fs::read(&manifest_path).unwrap();
-        assert!(restore(path.clone(), summary.id, &preview.confirmation)
-            .unwrap_err()
-            .to_string()
-            .contains("preview changed"));
+        let RestoreOutcome::PreviewChanged { preview } =
+            restore(path.clone(), summary.id, &preview.confirmation).unwrap()
+        else {
+            panic!("An extension installed after preview requires a new confirmation");
+        };
         assert!(!test.root.join("profiles").exists());
         assert!(!test.root.join("proxies.json").exists());
         assert_eq!(
             fs::read(&fingerprint_file).unwrap(),
             b"{\"name\":\"conflicting\"}"
         );
-        let preview = inspect(path.clone()).unwrap();
         let json = serde_json::to_value(&preview).unwrap();
         assert_eq!(json["extensions"][0]["action"], "local");
         assert_eq!(json["extensions"][0]["version"], "2.0");
-        restore(path, summary.id, &preview.confirmation).unwrap();
+        assert!(matches!(
+            restore(path, summary.id, &preview.confirmation).unwrap(),
+            RestoreOutcome::Restored { .. }
+        ));
         assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
         assert_eq!(
             fs::read(installed.join("worker.js")).unwrap(),

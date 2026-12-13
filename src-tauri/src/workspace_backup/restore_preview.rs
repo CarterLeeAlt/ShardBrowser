@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::{fs, io, path::Path};
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct ProfileReference {
     id: String,
     name: String,
@@ -27,7 +27,7 @@ impl ProfileReference {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 enum ExtensionAction {
     Local { version: String },
@@ -35,7 +35,7 @@ enum ExtensionAction {
     Disable { reason: &'static str },
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct ExtensionChoice {
     id: String,
     name: String,
@@ -44,14 +44,14 @@ struct ExtensionChoice {
     action: ExtensionAction,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub(super) struct LoginWarning {
     #[serde(flatten)]
     profile: ProfileReference,
     reason: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RestorePreview {
     #[serde(flatten)]

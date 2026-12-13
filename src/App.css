@@ -1821,6 +1821,7 @@ button.status-pill.status-link:focus-visible { box-shadow: none; }
 }
 .rows > .list-state { border: 0; }
 .list-state-error { color: var(--err); text-align: start; padding: 10px 12px; }
+.last-run-blocked { color: var(--err); white-space: nowrap; }
 .error {
   background: #fb71851f;
   border: 1px solid #fb718555;

@@ -248,15 +248,23 @@ struct KeyUpdate {
     recovery: ProfileKey,
 }
 
+enum BrowserKey {
+    New,
+    Registered,
+    NeedsRegistration {
+        key: Zeroizing<Vec<u8>>,
+        audited_fingerprint: Option<[u8; 32]>,
+    },
+}
+
 // Only unreadable DPAPI data whose wrapper matches the authenticated recovery
 // record is eligible for replacement. A readable key can confirm a rewrap.
-fn prepare_browser(
+fn inspect_browser_key(
     vault: &Vault,
     secret: &Secret,
     id: &str,
     data: &Path,
-    initialize: bool,
-) -> Result<Option<KeyUpdate>> {
+) -> Result<BrowserKey> {
     let recovered: Option<ProfileKey> = read_optional(&data.join(PROFILE_KEY_FILE))?;
     let inspection = cookies::inspect_login_key(data);
     let existing = if recovered.is_none() {
@@ -264,7 +272,7 @@ fn prepare_browser(
     } else {
         inspection?
     };
-    let (key, local_state, fingerprint) = if let Some(existing) = existing {
+    if let Some(existing) = existing {
         let previous = recovered
             .as_ref()
             .map(|entry| {
@@ -279,32 +287,54 @@ fn prepare_browser(
             if let Some(previous) = &previous {
                 ensure!(current.as_slice() == previous.as_ref(), KEY_MISMATCH);
             }
-            if existing.audited {
-                if recovered.is_some_and(|entry| entry.fingerprint == existing.fingerprint) {
-                    return Ok(None);
-                }
-                (current, None, existing.fingerprint)
-            } else {
-                let (bytes, fingerprint) = cookies::prepare_login_key(data, &current)?;
-                (current, Some(bytes), fingerprint)
+            if existing.audited
+                && recovered.is_some_and(|entry| entry.fingerprint == existing.fingerprint)
+            {
+                return Ok(BrowserKey::Registered);
             }
+            Ok(BrowserKey::NeedsRegistration {
+                key: current,
+                audited_fingerprint: existing.audited.then_some(existing.fingerprint),
+            })
         } else {
             let previous = previous.context(KEY_UNAVAILABLE)?;
             ensure!(
                 recovered.is_some_and(|entry| entry.fingerprint == existing.fingerprint),
                 KEY_MISMATCH
             );
-            let (bytes, fingerprint) = cookies::prepare_login_key(data, previous.as_ref())?;
-            (Zeroizing::new(previous.to_vec()), Some(bytes), fingerprint)
+            Ok(BrowserKey::NeedsRegistration {
+                key: Zeroizing::new(previous.to_vec()),
+                audited_fingerprint: None,
+            })
         }
     } else {
         ensure!(recovered.is_none(), KEY_MISMATCH);
-        if !initialize {
-            return Ok(None);
+        Ok(BrowserKey::New)
+    }
+}
+
+fn prepare_browser(
+    vault: &Vault,
+    secret: &Secret,
+    id: &str,
+    data: &Path,
+    initialize: bool,
+) -> Result<Option<KeyUpdate>> {
+    let (key, audited_fingerprint) = match inspect_browser_key(vault, secret, id, data)? {
+        BrowserKey::Registered => return Ok(None),
+        BrowserKey::New if !initialize => return Ok(None),
+        BrowserKey::New => (Zeroizing::new(random::<32>()?.to_vec()), None),
+        BrowserKey::NeedsRegistration {
+            key,
+            audited_fingerprint,
+        } => (key, audited_fingerprint),
+    };
+    let (local_state, fingerprint) = match audited_fingerprint {
+        Some(fingerprint) => (None, fingerprint),
+        None => {
+            let (bytes, fingerprint) = cookies::prepare_login_key(data, &key)?;
+            (Some(bytes), fingerprint)
         }
-        let key = Secret::new(random()?);
-        let (bytes, fingerprint) = cookies::prepare_login_key(data, key.as_ref())?;
-        (Zeroizing::new(key.to_vec()), Some(bytes), fingerprint)
     };
     Ok(Some(KeyUpdate {
         local_state,
@@ -407,14 +437,13 @@ fn browser_status(
     let path = root.join("user-data").join(&profile.id);
     let result = (|| -> Result<&'static str> {
         profile::validate_profile_id(&profile.id)?;
-        if prepare_browser(vault, secret, &profile.id, &path, false)?.is_some() {
-            return Ok("pending");
-        }
-        if path.join(PROFILE_KEY_FILE).try_exists()? {
-            Ok("ready")
-        } else {
-            Ok("new")
-        }
+        Ok(
+            match inspect_browser_key(vault, secret, &profile.id, &path)? {
+                BrowserKey::NeedsRegistration { .. } => "pending",
+                BrowserKey::Registered => "ready",
+                BrowserKey::New => "new",
+            },
+        )
     })();
     let (state, reason) = match result {
         Ok("pending") => (
@@ -528,20 +557,55 @@ pub(crate) fn unlock(password: String) -> Result<Status> {
     status_locked(&root, Some(&vault))
 }
 
+fn check_unprotected_browser(data: &Path) -> Result<()> {
+    ensure!(
+        !data.join(PROFILE_KEY_FILE).try_exists()?,
+        crate::errors::conflict(
+            "Portable login settings are missing. Use the complete portable directory."
+        )
+    );
+    check_login_without_recovery(cookies::inspect_login_key(data), false, || Ok(false)).map(drop)
+}
+
+pub(crate) fn launch_blockers(
+    root: &Path,
+    profiles: &[profile::ProfileMeta],
+) -> std::collections::HashMap<String, String> {
+    let protection = Vault::read(root).and_then(|vault| {
+        vault
+            .map(|vault| vault.local_secret().map(|secret| (vault, secret)))
+            .transpose()
+    });
+    let user_data = root.join("user-data");
+    profiles
+        .iter()
+        .filter_map(|profile| {
+            let reason = match &protection {
+                Ok(protection) => {
+                    let path = user_data.join(&profile.id);
+                    let check =
+                        profile::validate_profile_id(&profile.id).and_then(|()| match protection {
+                            Some((vault, secret)) => {
+                                inspect_browser_key(vault, secret, &profile.id, &path).map(drop)
+                            }
+                            None => check_unprotected_browser(&path),
+                        });
+                    check.err()?.to_string()
+                }
+                Err(error) => error.to_string(),
+            };
+            Some((profile.id.clone(), reason))
+        })
+        .collect()
+}
+
 pub(crate) fn prepare_launch(id: &str, temporary: bool) -> Result<()> {
     let _guard = process::lock_profile_resources()?;
     profile::recover_interrupted_operations_locked()?;
     let root = store::config_root()?;
     let data = root.join("user-data").join(id);
     let Some(vault) = Vault::read(&root)? else {
-        ensure!(
-            !data.join(PROFILE_KEY_FILE).try_exists()?,
-            crate::errors::conflict(
-                "Portable login settings are missing. Use the complete portable directory."
-            )
-        );
-        check_login_without_recovery(cookies::inspect_login_key(&data), false, || Ok(false))?;
-        return Ok(());
+        return check_unprotected_browser(&data);
     };
     let secret = vault.local_secret()?;
     if temporary {

@@ -74,10 +74,30 @@ async fn mcp_download() -> Result<String, String> {
 
 // ---- Profiles ----
 
+#[derive(serde::Serialize)]
+struct ListedProfile {
+    #[serde(flatten)]
+    profile: profile::ProfileMeta,
+    launch_blocker: Option<String>,
+}
+
 #[tauri::command]
-fn profile_list() -> Result<Vec<profile::ProfileMeta>, String> {
-    let profiles = profile::list_all().map_err(|e| e.to_string())?;
-    display_order::sort_profiles(profiles).map_err(|e| e.to_string())
+async fn profile_list() -> Result<Vec<ListedProfile>, String> {
+    tokio::task::spawn_blocking(|| -> anyhow::Result<_> {
+        let _guard = process::lock_profile_resources()?;
+        let profiles = display_order::sort_profiles(profile::list_all()?)?;
+        let mut blockers = portable_login::launch_blockers(&store::config_root()?, &profiles);
+        Ok(profiles
+            .into_iter()
+            .map(|profile| ListedProfile {
+                launch_blocker: blockers.remove(&profile.id),
+                profile,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -1343,18 +1363,22 @@ async fn portable_login_status() -> Result<portable_login::Status, String> {
 
 #[tauri::command]
 async fn portable_login_set_password(password: String) -> Result<portable_login::Status, String> {
-    tokio::task::spawn_blocking(move || portable_login::set_password(password))
+    let status = tokio::task::spawn_blocking(move || portable_login::set_password(password))
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|error| format!("{error:#}"))
+        .map_err(|error| format!("{error:#}"))?;
+    notify_store_changed("portable-login");
+    Ok(status)
 }
 
 #[tauri::command]
 async fn portable_login_unlock(password: String) -> Result<portable_login::Status, String> {
-    tokio::task::spawn_blocking(move || portable_login::unlock(password))
+    let status = tokio::task::spawn_blocking(move || portable_login::unlock(password))
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|error| format!("{error:#}"))
+        .map_err(|error| format!("{error:#}"))?;
+    notify_store_changed("portable-login");
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1379,18 +1403,31 @@ async fn workspace_backup_inspect(
 }
 
 #[tauri::command]
+async fn workspace_backup_prepare_restore() -> Result<extension_sync::SyncStatus, String> {
+    tokio::task::spawn_blocking(|| {
+        workspace_backup::check_restore_destination(&store::config_root()?)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(extension_sync::sync(true).await)
+}
+
+#[tauri::command]
 async fn workspace_backup_restore(
     path: std::path::PathBuf,
     id: uuid::Uuid,
     confirmation: String,
-) -> Result<workspace_backup::RestoreResult, String> {
-    let (summary, restored_proxy_ids) =
+) -> Result<workspace_backup::RestoreOutcome, String> {
+    let outcome =
         tokio::task::spawn_blocking(move || workspace_backup::restore(path, id, &confirmation))
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| format!("{error:#}"))?;
-    test_restored_proxies(&restored_proxy_ids);
-    Ok(summary)
+    if let workspace_backup::RestoreOutcome::Restored { proxy_ids, .. } = &outcome {
+        test_restored_proxies(proxy_ids);
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -1582,6 +1619,7 @@ pub fn run() {
             profile_backup_export,
             profile_backup_import,
             workspace_backup_export,
+            workspace_backup_prepare_restore,
             workspace_backup_inspect,
             workspace_backup_restore,
             mcp_download,

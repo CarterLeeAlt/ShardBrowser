@@ -1400,7 +1400,11 @@ mod tests {
             &preview.confirmation,
         );
         fs::remove_file(workspace_path).unwrap();
-        assert_eq!(restored.unwrap().0.summary, summary);
+        let crate::workspace_backup::RestoreOutcome::Restored { result, .. } = restored.unwrap()
+        else {
+            panic!("Expected complete backup restore to finish");
+        };
+        assert_eq!(result.summary, summary);
         let (mut child, endpoint) = start(&profile::user_data_dir(&source.meta.id).unwrap()).await;
         let reopened = command(&endpoint, "Storage.getCookies", json!({})).await;
         let cookies = reopened["cookies"].as_array().unwrap();

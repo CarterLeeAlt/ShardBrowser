@@ -8,7 +8,6 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -76,7 +75,7 @@ enum EntryOutcome {
     Unchanged(String),
 }
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
+static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static LAST: OnceLock<Mutex<Option<SyncStatus>>> = OnceLock::new();
 
 pub fn last_status() -> Option<SyncStatus> {
@@ -87,14 +86,17 @@ pub fn last_status() -> Option<SyncStatus> {
 }
 
 pub async fn sync(force: bool) -> SyncStatus {
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return SyncStatus {
-            failures: vec!["Extension sync is already running".into()],
-            ..SyncStatus::default()
-        };
-    }
+    let _guard = match SYNC_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            let guard = SYNC_LOCK.lock().await;
+            if let Some(status) = last_status().filter(|status| !force || !status.throttled) {
+                return status;
+            }
+            guard
+        }
+    };
     let status = sync_inner(force).await;
-    RUNNING.store(false, Ordering::SeqCst);
     if let Ok(mut last) = LAST.get_or_init(|| Mutex::new(None)).lock() {
         *last = Some(status.clone());
     }
@@ -460,6 +462,25 @@ fn write_state(path: &Path, state: &State) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_forced_refresh_waits_for_the_current_sync() {
+        let guard = SYNC_LOCK.lock().await;
+        let mut waiting = Box::pin(sync(true));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+
+        let state = LAST.get_or_init(|| Mutex::new(None));
+        let previous = state.lock().unwrap().replace(SyncStatus {
+            checked_at: Some(123),
+            ..SyncStatus::default()
+        });
+        drop(guard);
+
+        let completed = waiting.await;
+        *state.lock().unwrap() = previous;
+        assert_eq!(completed.checked_at, Some(123));
+        assert!(completed.failures.is_empty());
+    }
 
     // Neutral values: production code never pins a version or checksum.
     const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><gupdate xmlns="http://www.google.com/update2/response" protocol="2.0" server="prod"><daystart elapsed_days="1" elapsed_seconds="2"/><app appid="bgnkhhnnamicmpeenaelnjfhikgbkllg" cohort="1::" cohortname="" status="ok"><updatecheck _esbAllowlist="true" codebase="https://clients2.googleusercontent.com/crx/blobs/example/EXAMPLE_2_7_13_41.crx" fp="1.00" hash_sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" protected="0" size="1234567" status="ok" version="2.7.13.41"/></app></gupdate>"#;

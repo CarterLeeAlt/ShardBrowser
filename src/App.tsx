@@ -407,6 +407,7 @@ type ProfileMeta = {
   notes: string;
   proxy_id: string | null;
   last_launched_at: string | null;
+  launch_blocker?: string | null;
   created_at: string | null;
   folder: string;
   /// Cumulative engine uptime in ms across completed runs.
@@ -588,12 +589,14 @@ export default function App() {
       toast.ok(tr("Browser data unlocked"));
     }
   });
-  const workspaceBackup = useWorkspaceBackup(async (preview) => {
+  const workspaceBackup = useWorkspaceBackup(async (preview, previous) => {
     setSection("settings");
     return (await confirmModal({
       title: tr("Restore complete backup"),
-      message: tr("Restore {0} profiles, {1} proxies and {2} folders?", preview.profiles, preview.proxies, preview.folders.length),
-      details: <WorkspaceRestoreDetails preview={preview} />,
+      message: previous
+        ? tr("The restore preview has changed. Review the changes and confirm again.")
+        : tr("Restore {0} profiles, {1} proxies and {2} folders?", preview.profiles, preview.proxies, preview.folders.length),
+      details: <WorkspaceRestoreDetails preview={preview} previous={previous} />,
       confirmLabel: tr("Restore complete backup"),
     })) === true;
   });
@@ -1180,7 +1183,7 @@ function BrowsersView({ handlePortableLaunchError }: { handlePortableLaunchError
   };
   useEffect(() => { reload(); }, []);
   // Pick up profiles/proxies created via the automation API or MCP live.
-  useStoreChanged(reload, ["profiles", "proxies", "trash"]);
+  useStoreChanged(reload, ["profiles", "proxies", "trash", "portable-login"]);
   useEffect(() => {
     invoke<FingerprintEntry[]>("fingerprint_list").then(setFingerprints).catch((e) => toast.err(tr("Unable to load template library: {0}", tr(String(e)))));
   }, []);
@@ -1962,7 +1965,11 @@ function BrowsersView({ handlePortableLaunchError }: { handlePortableLaunchError
                 >
                   {p.notes ? <span className="notes-text">{p.notes}</span> : <span className="muted">—</span>}
                 </div>
-                <div className="cell-lastrun"><span className="muted">{p.last_launched_at ? fmtTs(p.last_launched_at) : tr("never")}</span></div>
+                <div className="cell-lastrun">
+                  {p.launch_blocker && !isRunning ? (
+                    <span className="last-run-blocked" title={tr("{0}\nLast run · {1}", tr(p.launch_blocker), p.last_launched_at ? fmtTs(p.last_launched_at) : tr("never"))}>{tr("Cannot start")}</span>
+                  ) : <span className="muted">{p.last_launched_at ? fmtTs(p.last_launched_at) : tr("never")}</span>}
+                </div>
                 <div className="row-actions">
                   <button
                     className="icon-btn btn-launch"
