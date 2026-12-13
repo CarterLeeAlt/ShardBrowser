@@ -48,6 +48,8 @@ assert.equal(switched.noise.canvas.seed, 9183);
 assert.deepEqual(template, { screen: { width: 1920 }, navigator: { vendor: "Template vendor" } });
 const fresh = toStored(defaultForm(), null);
 assert.equal(fresh._meta.id, "");
+assert.equal(Object.hasOwn(fresh._meta, "extensions"), false);
+assert.deepEqual(toStored({ ...form, extensions: [] }, null, original, form)._meta.extensions, []);
 assert.equal(fresh.noise.canvas.seed, 0);
 assert.equal(fresh.navigator.language, "auto");
 console.log("Editor regression passed: create, edit, language/DNT, preset switch, identity, and concurrent edits.");

@@ -679,11 +679,6 @@ async fn trash_empty() -> Result<usize, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
-fn extension_defaults() -> Result<Vec<String>, String> {
-    extensions::default_selection().map_err(|error| format!("{error:#}"))
-}
-
 /// Run the default-extension sync now; background startup runs share the same
 /// lock, so a manual click never races the automatic check.
 #[tauri::command]
@@ -1519,7 +1514,6 @@ pub fn run() {
             trash_purge,
             trash_empty,
             extension_list,
-            extension_defaults,
             extension_sync_now,
             extension_sync_status,
             extension_import,

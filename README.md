@@ -364,7 +364,7 @@ browserscan.net、fp.haru.gay、antcpt 的 reCAPTCHA 得分检测器 — 通常�
 （自动检查最多每 6 小时一次，扩展库的“同步默认扩展”可立即检查）：
 版本、大小、SHA-256 和下载地址都取自官方更新响应，代码里只固定扩展 ID。
 库内同版本跳过；新版本会在所有使用它的浏览器关闭后替换，环境引用继续有效。
-导入成功后写入 `shardx-launcher/default-extensions.json`，新建环境自动预选；
+导入成功后写入 `shardx-launcher/default-extensions.json`，新建环境自动启用默认扩展；
 HTTP API 和 MCP 创建时省略 `extensions` 也会使用这份默认值，显式传 `[]` 则
 不启用任何扩展。已有环境会在首次同步时补上缺的 ID，浏览器正在运行的留到
 下次启动；此后环境自己的选择不会被覆盖。删除默认扩展前，先从默认列表移除它。

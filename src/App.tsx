@@ -1594,14 +1594,11 @@ function BrowsersView() {
     } catch (e) { toast.err(String(e)); }
   };
 
-  const newProfile = async () => {
-    try {
-      const extensions = await invoke<string[]>("extension_defaults");
-      setRenaming(null);
-      setDraft({ ...defaultForm(), extensions });
-      setDraftBaseline(null);
-      setExpanded("__new__");
-    } catch (e) { toast.err(String(e)); }
+  const newProfile = () => {
+    setRenaming(null);
+    setDraft(defaultForm());
+    setDraftBaseline(null);
+    setExpanded("__new__");
   };
 
   const nameError = draft ? displayNameError(draft.name, draftBaseline?.name) : null;
@@ -2513,7 +2510,7 @@ function InlineEditor({
           </label>
         </div>
       </div>
-      <ExtensionPicker value={f.extensions} onChange={(ids) => u("extensions", ids)} />
+      {f.id && <ExtensionPicker value={f.extensions} onChange={(ids) => u("extensions", ids)} />}
       <div className="ie-foot">
         <button className="btn-ghost" onClick={onCancel}>{tr("Cancel")}</button>
         <button className="btn-primary" onClick={onSave} disabled={nameError != null} title={nameError ?? undefined}>

@@ -185,7 +185,7 @@ export function toStored(f: ProfileForm, lib: { payload: any } | null, existing:
   base._meta = { ...(existing?._meta ?? {}), id: f.id };
   if (changed("gpu_preset_id")) base._meta.gpu_preset_id = f.gpu_preset_id;
   if (existing?._revision) base._revision = existing._revision;
-  if (changed("extensions")) base._meta.extensions = f.extensions;
+  if (f.id && changed("extensions")) base._meta.extensions = f.extensions;
   if (changed("proxy_id")) base._meta.proxy_id = f.proxy_id;
   if (changed("name")) base.name = f.name;
   if (changed("notes")) base.notes = f.notes;
