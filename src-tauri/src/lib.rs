@@ -1359,7 +1359,7 @@ async fn workspace_backup_export(
 #[tauri::command]
 async fn workspace_backup_inspect(
     path: std::path::PathBuf,
-) -> Result<workspace_backup::Summary, String> {
+) -> Result<workspace_backup::RestorePreview, String> {
     tokio::task::spawn_blocking(move || workspace_backup::inspect(path))
         .await
         .map_err(|e| e.to_string())?
@@ -1370,8 +1370,9 @@ async fn workspace_backup_inspect(
 async fn workspace_backup_restore(
     path: std::path::PathBuf,
     id: uuid::Uuid,
+    confirmation: String,
 ) -> Result<workspace_backup::Summary, String> {
-    tokio::task::spawn_blocking(move || workspace_backup::restore(path, id))
+    tokio::task::spawn_blocking(move || workspace_backup::restore(path, id, &confirmation))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{e:#}"))

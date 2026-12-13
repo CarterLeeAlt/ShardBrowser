@@ -54,7 +54,7 @@ import { AUTO_LANG, AUTO_TZ, defaultForm, fromStored, toStored, type GeoMode, ty
 import { tr } from "./i18n";
 import { ExtensionsView, ExtensionPicker, type ExtensionSyncStatus } from "./Extensions";
 import { TrashView } from "./Trash";
-import { updateWorkspaceFolders, useWorkspaceBackup, useWorkspaceFolders, WorkspaceBackup } from "./WorkspaceBackup";
+import { updateWorkspaceFolders, useWorkspaceBackup, useWorkspaceFolders, WorkspaceBackup, WorkspaceRestoreDetails } from "./WorkspaceBackup";
 
 // Host OS of the launcher window (never spoofed) — drives default OS tab + titlebar.
 function detectHostOs(): "macOS" | "Windows" | "Linux" {
@@ -233,6 +233,7 @@ type ConfirmButton = { label: string; value: any; danger?: boolean; primary?: bo
 type ConfirmReq = {
   title?: string;
   message: string;
+  details?: ReactNode;
   buttons: ConfirmButton[];
   resolve: (v: any) => void;
 };
@@ -241,6 +242,7 @@ let confirmSub: ((req: ConfirmReq | null) => void) | null = null;
 function confirmModal(opts: {
   title?: string;
   message: string;
+  details?: ReactNode;
   buttons?: ConfirmButton[];
   danger?: boolean;
 }): Promise<any> {
@@ -250,7 +252,7 @@ function confirmModal(opts: {
         { label: tr("Cancel"), value: false },
         { label: opts.danger ? tr("Delete") : tr("OK"), value: true, danger: opts.danger, primary: !opts.danger },
       ];
-    confirmSub?.({ title: opts.title, message: opts.message, buttons, resolve });
+    confirmSub?.({ title: opts.title, message: opts.message, details: opts.details, buttons, resolve });
   });
 }
 
@@ -294,19 +296,23 @@ function ConfirmHost() {
   const done = (v: any) => { req.resolve(v); setReq(null); };
   return (
     <DialogBackdrop onClose={() => done(null)}>
-      <div className="dialog dialog-confirm">
+      <div className={req.details ? "dialog dialog-wide" : "dialog dialog-confirm"}
+        role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title"
+        onKeyDown={(event) => { if (event.key === "Escape") done(null); }}>
         <header className="dialog-head">
-          <h2>{req.title ?? tr("Confirm")}</h2>
-          <button className="icon-btn" onClick={() => done(null)} aria-label={tr("Close")} title={tr("Close")}><X /></button>
+          <h2 id="confirm-dialog-title">{req.title ?? tr("Confirm")}</h2>
+          {!req.details && <button className="icon-btn" onClick={() => done(null)} aria-label={tr("Close")} title={tr("Close")}><X /></button>}
         </header>
         <div className="dialog-body">
           <p className="confirm-msg">{req.message}</p>
+          {req.details}
         </div>
         <div className="confirm-actions">
           {req.buttons.map((b, i) => (
             <button
               key={i}
               className={`btn-sm ${b.primary ? "btn-primary" : "btn-ghost"} ${b.danger ? "danger" : ""}`}
+              autoFocus={Boolean(req.details) && i === 0}
               onClick={() => done(b.value)}
             >
               {b.label}
@@ -566,9 +572,13 @@ export default function App() {
     onError: toast.err,
   };
   const [section, setSection] = useState<Section>("browsers");
-  const workspaceBackup = useWorkspaceBackup(async (title, message) => {
+  const workspaceBackup = useWorkspaceBackup(async (preview) => {
     setSection("settings");
-    return (await confirmModal({ title, message, buttons: [
+    return (await confirmModal({
+      title: tr("Restore from backup"),
+      message: tr("Restore {0} browser profiles with their saved fingerprints, {1} proxies and {2} folders?", preview.profiles, preview.proxies, preview.folders.length),
+      details: <WorkspaceRestoreDetails preview={preview} />,
+      buttons: [
       { label: tr("Cancel"), value: false },
       { label: tr("Restore"), value: true, primary: true },
     ] })) === true;

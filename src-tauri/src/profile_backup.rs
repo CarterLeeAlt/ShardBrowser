@@ -1379,7 +1379,12 @@ mod tests {
             .join(format!("{}.shardx-workspace", uuid::Uuid::new_v4()));
         let summary = crate::workspace_backup::export(workspace_path.clone(), Vec::new()).unwrap();
         crate::workspace_backup::tests::move_live_to_fixture(&test.root);
-        let restored = crate::workspace_backup::restore(workspace_path.clone(), summary.id);
+        let preview = crate::workspace_backup::inspect(workspace_path.clone()).unwrap();
+        let restored = crate::workspace_backup::restore(
+            workspace_path.clone(),
+            summary.id,
+            &preview.confirmation,
+        );
         fs::remove_file(workspace_path).unwrap();
         assert_eq!(restored.unwrap(), summary);
         let (mut child, endpoint) = start(&profile::user_data_dir(&source.meta.id).unwrap()).await;

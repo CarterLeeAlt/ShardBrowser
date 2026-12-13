@@ -29,6 +29,13 @@ const CATALOG: &[CatalogEntry] = &[
 const STATE_FILE: &str = "extension-sync.json";
 const CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 
+pub(crate) fn default_label(id: &str) -> Option<&'static str> {
+    CATALOG
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.label)
+}
+
 struct CatalogEntry {
     id: &'static str,
     label: &'static str,
