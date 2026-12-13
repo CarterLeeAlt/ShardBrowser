@@ -33,7 +33,7 @@
   --radius:    8px;
   --radius-lg: 12px;
   --sidebar-width: var(--layout-sidebar-width);
-  --main-padding: 24px;
+  --main-padding: var(--main-max-padding);
   --diamond: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
 
   font-family: var(--font-app);
@@ -674,6 +674,9 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
 
 /* ===== rows ===== */
 
+.rows, .sort-overlay {
+  --rows-min-width: var(--table-min-width);
+}
 .rows {
   container-type: inline-size;
   background: var(--bg-1);
@@ -681,16 +684,17 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   border-radius: var(--radius-lg);
   overflow-x: auto;
 }
+.browser-rows { --rows-min-width: max(var(--table-min-width), var(--editor-min-width)); }
 .t-cols, .p-cols {
   display: grid;
-  min-width: var(--table-min-width);
+  min-width: var(--rows-min-width);
   gap: var(--column-gap);
   min-height: 40px;
   padding-block: 5px;
   padding-inline: var(--table-padding-start) var(--table-padding-end);
   align-items: center;
   /* Every growing track gets its floor plus the same share of spare space. */
-  --column-extra: calc((max(100cqw, var(--table-min-width)) - var(--table-tracks-width)) / var(--growing-columns));
+  --column-extra: calc((max(100cqw, var(--rows-min-width)) - var(--table-tracks-width)) / var(--growing-columns));
 }
 /* Keep long values inside their own track. */
 :is(.t-cols, .p-cols) > * { min-width: 0; }
@@ -932,9 +936,8 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   min-width: 0;
   margin: 0;
   border: 0;
-  position: sticky;
-  left: 0;
-  width: 100cqw;
+  width: max(100cqw, var(--editor-min-width));
+  position: relative;
   padding: 14px 18px 14px 22px;
   border-top: 1px solid var(--bd-1);
   background: linear-gradient(180deg, #181c26 0%, #14171f 100%);
@@ -970,7 +973,7 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   clip-path: var(--diamond);
 }
 
-.inline-editor label {
+.inline-editor :is(label, .control-field) {
   display: flex; flex-direction: column; gap: 5px;
   font-size: var(--text-body); color: var(--tx-3);
 }
@@ -978,6 +981,7 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   color: var(--tx-3);
   display: block;
 }
+.inline-editor .lbl { white-space: nowrap; }
 .inline-editor input.input-invalid {
   border-color: var(--err);
 }
@@ -988,7 +992,8 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
 }
 
 /* ===== custom select (CSSelect) ===== */
-.cs { position: relative; width: 100%; }
+.control-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cs { min-width: 0; width: 100%; }
 .cs-trigger {
   display: flex; align-items: center; justify-content: space-between;
   width: 100%;
@@ -1007,6 +1012,7 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .cs-caret {
+  flex: none;
   color: var(--tx-3); margin-left: 10px; font-size: var(--text-small);
   transition: transform .12s, color .12s;
 }
@@ -1021,7 +1027,9 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   border-radius: var(--radius);
   box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
   z-index: 9000;
-  max-height: 280px; overflow-y: auto;
+  width: max-content;
+  max-height: 280px;
+  overflow: auto;
   padding: 4px;
 }
 .cs-opt {
@@ -1030,11 +1038,11 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   cursor: pointer; border-radius: 6px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.cs-opt:hover { background: var(--bg-3); color: var(--tx-1); }
+.cs-opt:hover, .cs-opt[data-highlighted] { background: var(--bg-3); color: var(--tx-1); }
 .cs-opt.active {
   background: var(--accent-dim); color: var(--accent-hi); font-weight: var(--font-weight-emphasis);
 }
-.cs-opt-label, .cs-opt-detail { display: block; white-space: normal; overflow-wrap: anywhere; }
+.cs-opt-label, .cs-opt-detail { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cs-opt-detail { color: var(--tx-3); font-size: var(--text-small); font-weight: var(--font-weight-regular); }
 
 /* ===== inline editor — larger controls ===== */
@@ -1050,10 +1058,11 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
 
 .form-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
-.form-row-3 { grid-template-columns: 1fr 1fr 1fr; }
+.form-row-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.form-row > * { min-width: 0; }
 
 /* Settings cards: stack each field's label above its control with a
    gap so the label text doesn't sit on top of the select/input.
@@ -1080,7 +1089,7 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   margin: 0;
   overflow-wrap: anywhere;
 }
-.settings-page .settings-card > label:not(.row-inline), .settings-page .settings-card > select {
+.settings-page .settings-card > :is(label:not(.row-inline), .control-field) {
   max-width: 420px;
 }
 .settings-page .settings-card > button { align-self: flex-start; }
@@ -1094,7 +1103,7 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   flex-direction: column;
   gap: 12px;
 }
-.settings-page .card label:not(.row-inline) {
+.settings-page .card :is(label:not(.row-inline), .control-field) {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1277,15 +1286,16 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
 
 .seg {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0;
   background: var(--bg-1);
   border: 1px solid var(--bd-1);
   border-radius: var(--radius);
   padding: 2px;
 }
-.seg-2 { grid-template-columns: 1fr 1fr; }
+.seg-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .seg-btn {
+  white-space: nowrap;
   background: transparent;
   color: var(--tx-2);
   border: 0;
@@ -1311,8 +1321,9 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   padding: 2px;
   gap: 0;
 }
-.tri-2 { grid-template-columns: 1fr 1fr; }
+.tri-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .tri-btn {
+  white-space: nowrap;
   background: transparent;
   color: var(--tx-3);
   border: 0;
@@ -1333,7 +1344,7 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   gap: 8px 12px;
 }
 .noise-grid-3 {
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 /* ===== bulk-import preview ===== */
@@ -1437,7 +1448,6 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
 
 /* ===== port-list chip editor ===== */
 
-.port-list-wrap { display: flex; flex-direction: column; gap: 4px; }
 .port-list {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   background: var(--bg-1);
@@ -2108,7 +2118,7 @@ button.status-pill.status-link:focus-visible { box-shadow: none; }
 .storage-table td:nth-child(2) { min-width: 160px; max-width: 250px; }
 .storage-table tr:last-child td { border-bottom: 0; }
 .operation-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; padding: 12px; border: 1px solid var(--bd-2); border-radius: var(--radius); background: var(--bg-2); overflow-wrap: anywhere; }
-.row-wrap:has(> :is(.t-cols, .p-cols)) { min-width: var(--table-min-width); }
+.row-wrap:has(> :is(.t-cols, .p-cols)) { min-width: var(--rows-min-width); }
 .operation-banner p { margin: 6px 0 0; }
 .operation-banner button { flex-shrink: 0; }
 @media (max-width: 1250px) {
@@ -2116,11 +2126,9 @@ button.status-pill.status-link:focus-visible { box-shadow: none; }
     --sidebar-width: 184px;
     --main-padding: 16px;
   }
-  .ie-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .runtime-update-row { grid-template-columns: minmax(0, 1fr); }
   .runtime-update-actions { justify-content: flex-start; flex-wrap: wrap; }
 }
 @media (max-width: 1000px) {
-  .ie-grid { grid-template-columns: minmax(0, 1fr); }
   .metric-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

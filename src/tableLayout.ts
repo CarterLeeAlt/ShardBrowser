@@ -12,6 +12,8 @@ export function applyTableLayout() {
   style.textContent = `:root {
     --layout-sidebar-width: ${layout.sidebarWidth}px;
     --main-min-padding: ${layout.minimumSidePadding}px;
+    --main-max-padding: ${layout.maximumSidePadding}px;
+    --editor-min-width: ${layout.editorMinWidth}px;
     --scrollbar-width: ${layout.scrollbarWidth}px;
     --table-border: ${layout.tableBorder}px;
     --column-gap: ${layout.columnGap}px;

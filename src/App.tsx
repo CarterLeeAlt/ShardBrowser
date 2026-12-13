@@ -6,6 +6,8 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ComponentPropsWithoutRef,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -2149,16 +2151,13 @@ function QuickEditDialog({
         </header>
         <div className="dialog-body">
           {kind === "proxy" ? (
-            <label>
-              <span className="lbl">{tr("Proxy")}</span>
-              <select value={proxyId ?? ""} title={currentProxy && optionText(currentProxy)} onChange={(e) => setProxyId(e.target.value || null)}>
-                <option value="">{tr("— direct connection —")}</option>
-                {proxyId && !currentProxy && <option value={proxyId} disabled>{tr("Proxy not found")}</option>}
-                {proxyOptions.map((option) => (
-                  <option key={option.value} value={option.value}>{optionText(option)}</option>
-                ))}
-              </select>
-            </label>
+            <NativeSelectField label={tr("Proxy")} value={proxyId ?? ""} title={currentProxy && optionText(currentProxy)} onChange={(e) => setProxyId(e.target.value || null)}>
+              <option value="">{tr("— direct connection —")}</option>
+              {proxyId && !currentProxy && <option value={proxyId} disabled>{tr("Proxy not found")}</option>}
+              {proxyOptions.map((option) => (
+                <option key={option.value} value={option.value}>{optionText(option)}</option>
+              ))}
+            </NativeSelectField>
           ) : (
             <label>
               <span className="lbl">{tr("Notes")}</span>
@@ -2363,31 +2362,29 @@ function InlineEditor({
             error={nameError}
           />
 
-          <label>
-            <span className="lbl">{tr("Operating system")}</span>
-            <div className="seg">
+          <ControlField label={tr("Operating system")}>
+            {(captionId) => <div className="seg" role="group" aria-labelledby={captionId}>
               {OS_PLATFORMS.map((platform) => (
                 <button
                   key={platform}
                   type="button"
                   className={`seg-btn ${osFilter === platform ? "active" : ""}`}
+                  aria-pressed={osFilter === platform}
                   onClick={() => pickOs(platform)}
                 >
                   {platform}
                 </button>
               ))}
-            </div>
-          </label>
+            </div>}
+          </ControlField>
 
-          <label>
-            <span className="lbl">{tr("GPU / device (from Template Library)")}</span>
-            <CSSelect
-              value={f.gpu_preset_id}
-              onChange={(v) => setGpu(v)}
-              placeholder={tr("No {0} templates in the library", osFilter)}
-              options={gpusForOs.map((g) => ({ value: g.id, label: g.label }))}
-            />
-          </label>
+          <CSSelect
+            label={tr("GPU / device (from Template Library)")}
+            value={f.gpu_preset_id}
+            onChange={(v) => setGpu(v)}
+            placeholder={tr("No {0} templates in the library", osFilter)}
+            options={gpusForOs.map((g) => ({ value: g.id, label: g.label }))}
+          />
 
           <Field label={tr("User-Agent")} value={f.user_agent} onChange={(v) => u("user_agent", v)} mono />
 
@@ -2406,43 +2403,37 @@ function InlineEditor({
             />
           </div>
 
-          <label>
-            <span className="lbl">{tr("Proxy")}</span>
-            <CSSelect
-              value={f.proxy_id ?? ""}
-              onChange={(v) => u("proxy_id", v ? v : null)}
-              placeholder={tr("Proxy not found")}
-              options={[
-                { value: "", label: tr("— direct connection —") },
-                ...proxies.map(proxyBindingOption),
-              ]}
-            />
-          </label>
+          <CSSelect
+            label={tr("Proxy")}
+            value={f.proxy_id ?? ""}
+            onChange={(v) => u("proxy_id", v ? v : null)}
+            placeholder={tr("Proxy not found")}
+            options={[
+              { value: "", label: tr("— direct connection —") },
+              ...proxies.map(proxyBindingOption),
+            ]}
+          />
         </div>
 
         {/* ----- col 2: locale + noise ----- */}
         <div className="ie-section">
           <div className="ie-section-title">{tr("Locale")}</div>
           <div className="form-row">
-            <label>
-              <span className="lbl">{tr("Timezone")}</span>
-              <CSSelect
-                value={f.timezone}
-                onChange={(v) => u("timezone", v)}
-                options={TIMEZONES.map((tz) => ({
-                  value: tz,
-                  label: tz === AUTO_TZ ? tr("Auto (from proxy geo)") : tz,
-                }))}
-              />
-            </label>
-            <label>
-              <span className="lbl">{tr("Language")}</span>
-              <CSSelect
-                value={f.language}
-                onChange={(v) => u("language", v)}
-                options={LOCALES.map((l) => ({ value: l.code, label: tr(l.label) }))}
-              />
-            </label>
+            <CSSelect
+              label={tr("Timezone")}
+              value={f.timezone}
+              onChange={(v) => u("timezone", v)}
+              options={TIMEZONES.map((tz) => ({
+                value: tz,
+                label: tz === AUTO_TZ ? tr("Auto (from proxy geo)") : tz,
+              }))}
+            />
+            <CSSelect
+              label={tr("Language")}
+              value={f.language}
+              onChange={(v) => u("language", v)}
+              options={LOCALES.map((l) => ({ value: l.code, label: tr(l.label) }))}
+            />
           </div>
 
           <div className="ie-section-title" style={{ marginTop: 6 }}>{tr("Noise")}</div>
@@ -2466,41 +2457,36 @@ function InlineEditor({
         <div className="ie-section">
           <div className="ie-section-title">{tr("Privacy")}</div>
           <div className="form-row">
-            <label>
-              <span className="lbl">WebRTC</span>
-              <CSSelect
-                value={f.webrtc}
-                onChange={(v) => u("webrtc", v as WebRtcMode)}
-                options={[
-                  { value: "auto", label: tr("Auto") },
-                  { value: "tcp_only", label: tr("TCP only") },
-                  { value: "block", label: tr("Block") },
-                ]}
-              />
-            </label>
-            <label>
-              <span className="lbl">{tr("Do Not Track")}</span>
-              <CSSelect
-                value={f.do_not_track ? "1" : "0"}
-                onChange={(v) => u("do_not_track", v === "1")}
-                options={[
-                  { value: "0", label: tr("Off") },
-                  { value: "1", label: tr("On (send DNT: 1)") },
-                ]}
-              />
-            </label>
+            <CSSelect
+              label="WebRTC"
+              value={f.webrtc}
+              onChange={(v) => u("webrtc", v as WebRtcMode)}
+              options={[
+                { value: "auto", label: tr("Auto") },
+                { value: "tcp_only", label: tr("TCP only") },
+                { value: "block", label: tr("Block") },
+              ]}
+            />
+            <CSSelect
+              label={tr("Do Not Track")}
+              value={f.do_not_track ? "1" : "0"}
+              onChange={(v) => u("do_not_track", v === "1")}
+              options={[
+                { value: "0", label: tr("Off") },
+                { value: "1", label: tr("On (send DNT: 1)") },
+              ]}
+            />
           </div>
 
-          <label>
-            <span className="lbl">{tr("Geolocation")}</span>
-            <div className="seg seg-2">
+          <ControlField label={tr("Geolocation")}>
+            {(captionId) => <div className="seg seg-2" role="group" aria-labelledby={captionId}>
               {(["auto", "manual"] as GeoMode[]).map((m) => (
-                <button key={m} className={`seg-btn ${f.geo_mode === m ? "active" : ""}`} onClick={() => u("geo_mode", m)}>
+                <button key={m} type="button" className={`seg-btn ${f.geo_mode === m ? "active" : ""}`} aria-pressed={f.geo_mode === m} onClick={() => u("geo_mode", m)}>
                   {m === "auto" ? tr("Auto (from proxy)") : tr("Manual coords")}
                 </button>
               ))}
-            </div>
-          </label>
+            </div>}
+          </ControlField>
           {f.geo_mode === "manual" && (
             <div className="form-row form-row-3">
               <NumField label={tr("Latitude")} value={f.geo_lat} onChange={(v) => u("geo_lat", v)} step={0.0001} />
@@ -2548,6 +2534,27 @@ function ShardMini() {
 
 // ---- shared inputs ----
 
+function ControlField({ label, children }: {
+  label: string;
+  children: (captionId: string) => ReactNode;
+}) {
+  const captionId = useId();
+  return (
+    <div className="control-field">
+      <span id={captionId} className="lbl">{label}</span>
+      {children(captionId)}
+    </div>
+  );
+}
+
+function NativeSelectField({ label, ...props }: ComponentPropsWithoutRef<"select"> & { label: string }) {
+  return (
+    <ControlField label={label}>
+      {(captionId) => <select {...props} aria-labelledby={captionId} />}
+    </ControlField>
+  );
+}
+
 type FieldProps = {
   label: string;
   value: string;
@@ -2584,31 +2591,22 @@ function NumField({ label, value, onChange, step }: { label: string; value: numb
   );
 }
 
-function Pair({
-  label, value, on, blockLabel,
-}: {
+function Pair({ label, value, on }: {
   label: string;
   value: NoiseMode;
   on: (v: NoiseMode) => void;
-  /// Allow/Block labels instead of Real/Auto (used by Ports).
-  blockLabel?: boolean;
 }) {
   const opts: NoiseMode[] = ["real", "auto"];
-  const labelFor = (o: NoiseMode) =>
-    blockLabel
-      ? (o === "real" ? tr("Allow") : tr("Block"))
-      : (o === "real" ? tr("Real") : tr("Auto noise"));
   return (
-    <label>
-      <span className="lbl">{label}</span>
-      <div className="tri tri-2">
+    <ControlField label={label}>
+      {(captionId) => <div className="tri tri-2" role="group" aria-labelledby={captionId}>
         {opts.map((o) => (
-          <button key={o} className={`tri-btn ${value === o ? "active" : ""}`} onClick={() => on(o)}>
-            {labelFor(o)}
+          <button key={o} type="button" className={`tri-btn ${value === o ? "active" : ""}`} aria-pressed={value === o} onClick={() => on(o)}>
+            {o === "real" ? tr("Real") : tr("Auto noise")}
           </button>
         ))}
-      </div>
-    </label>
+      </div>}
+    </ControlField>
   );
 }
 
@@ -2634,9 +2632,8 @@ function PortList({
   };
   const remove = (p: number) => onChange(value.filter((x) => x !== p));
   return (
-    <label className="port-list-wrap">
-      <span className="lbl">{label}</span>
-      <div className="port-list">
+    <ControlField label={label}>
+      {(captionId) => <div className="port-list">
         {value.map((p) => (
           <span key={p} className="port-chip">
             <span>{p}</span>
@@ -2647,111 +2644,171 @@ function PortList({
           type="text"
           inputMode="numeric"
           className="port-input"
+          aria-labelledby={captionId}
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" || e.key === "," || e.key === " ") { e.preventDefault(); commit(); } }}
           onBlur={commit}
           placeholder={value.length === 0 ? tr("e.g. 3389, 5900, 8080") : tr("add port…")}
         />
-      </div>
-    </label>
+      </div>}
+    </ControlField>
   );
 }
 
 type CSOption<T> = { value: T; label: string; detail?: string };
 
-/// Themed dropdown replacing the native select inside the profile editor.
+/// Themed select shared by the environment editor fields.
 function CSSelect<T extends string | number>({
-  value, options, onChange, placeholder,
+  label, value, options, onChange, placeholder,
 }: {
+  label: string;
   value: T;
   options: CSOption<T>[];
   onChange: (v: T) => void;
   placeholder?: string;
 }) {
-  const [open, setOpen] = useState(false);
+  const menuId = useId();
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  // Body portal so ancestor overflow:hidden can't clip the menu.
-  const [anchor, setAnchor] = useState<CSSProperties | null>(null);
+  const [anchor, setAnchor] = useState<CSSProperties>({});
+  const open = activeIndex !== null;
+  const selectedIndex = options.findIndex((option) => option.value === value);
+  const current = options[selectedIndex];
 
-  const place = () => {
-    const el = triggerRef.current;
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    const menuH = Math.min(280, options.reduce((height, option) => height + (option.detail ? 54 : 38), 10));
-    const titlebarBottom = document.querySelector(".titlebar")?.getBoundingClientRect().bottom ?? 0;
-    const above = Math.max(0, r.top - titlebarBottom - 8);
-    const below = Math.max(0, window.innerHeight - r.bottom - 8);
-    const up = below < menuH && above > below;
-    setAnchor({
-      left: r.left,
-      top: up ? undefined : r.bottom + 4,
-      bottom: up ? window.innerHeight - r.top + 4 : undefined,
-      width: r.width,
-      maxHeight: Math.min(280, up ? above : below),
-    });
-  };
-
-  const toggle = () => {
-    if (!open) place();
-    setOpen((v) => !v);
-  };
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
-    const onDoc = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (triggerRef.current?.contains(t) || menuRef.current?.contains(t)) return;
-      setOpen(false);
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const place = () => {
+      const rect = trigger.getBoundingClientRect();
+      const titlebarBottom = document.querySelector(".titlebar")?.getBoundingClientRect().bottom ?? 0;
+      const rows = trigger.closest(".rows")?.getBoundingClientRect();
+      if (rect.bottom <= titlebarBottom || rect.top >= window.innerHeight ||
+          (rows && (rect.right <= rows.left || rect.left >= rows.right))) {
+        setActiveIndex(null);
+        return;
+      }
+      const above = Math.max(0, rect.top - titlebarBottom - 8);
+      const below = Math.max(0, window.innerHeight - rect.bottom - 8);
+      const openUp = below < (menuRef.current?.scrollHeight ?? 280) && above > below;
+      const alignRight = window.innerWidth - rect.left < rect.right;
+      setAnchor({
+        left: alignRight ? undefined : Math.max(8, rect.left),
+        right: alignRight ? Math.max(8, window.innerWidth - rect.right) : undefined,
+        top: openUp ? undefined : rect.bottom + 4,
+        bottom: openUp ? window.innerHeight - rect.top + 4 : undefined,
+        minWidth: rect.width,
+        maxWidth: alignRight ? rect.right - 8 : window.innerWidth - rect.left - 8,
+        maxHeight: Math.min(280, openUp ? above : below),
+      });
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    // Re-anchor on page scroll/resize; ignore scrolls inside the menu.
-    const onScroll = (e: Event) => {
-      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
-      place();
+    const onOutsidePress = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!trigger.contains(target) && !menuRef.current?.contains(target)) setActiveIndex(null);
     };
-    document.addEventListener("mousedown", onDoc);
-    document.addEventListener("keydown", onKey);
+    const onScroll = (event: Event) => {
+      if (!menuRef.current?.contains(event.target as Node)) place();
+    };
+
+    place();
+    document.addEventListener("pointerdown", onOutsidePress);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", onScroll, true);
     return () => {
-      document.removeEventListener("mousedown", onDoc);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", onOutsidePress);
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open]);
+  }, [open, options.length]);
 
-  const current = options.find((o) => o.value === value);
+  useLayoutEffect(() => {
+    if (activeIndex === null) return;
+    const menu = menuRef.current;
+    const option = menu?.children.item(activeIndex);
+    if (!menu || !option) return;
+    const menuRect = menu.getBoundingClientRect();
+    const optionRect = option.getBoundingClientRect();
+    if (optionRect.top < menuRect.top) menu.scrollTop -= menuRect.top - optionRect.top;
+    if (optionRect.bottom > menuRect.bottom) menu.scrollTop += optionRect.bottom - menuRect.bottom;
+  }, [activeIndex, anchor]);
+
+  const choose = (option: CSOption<T>) => {
+    setActiveIndex(null);
+    onChange(option.value);
+  };
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "Tab") {
+      setActiveIndex(null);
+    } else if (event.key === "Escape" && open) {
+      event.preventDefault();
+      event.stopPropagation();
+      setActiveIndex(null);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      setActiveIndex(activeIndex === null
+        ? (selectedIndex >= 0 ? selectedIndex : step > 0 ? 0 : options.length - 1)
+        : Math.max(0, Math.min(options.length - 1, activeIndex + step)));
+    } else if (open && (event.key === "Home" || event.key === "End")) {
+      event.preventDefault();
+      setActiveIndex(event.key === "Home" ? 0 : options.length - 1);
+    } else if (open && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      const option = options[activeIndex];
+      if (option) choose(option);
+    }
+  };
+
+  const valueText = current ? optionText(current) : placeholder ?? "";
   return (
-    <div className={`cs ${open ? "cs-open" : ""}`}>
-      <button ref={triggerRef} type="button" className="cs-trigger" onClick={toggle}>
-        <span className="cs-value" title={current?.detail ? optionText(current) : undefined}>{current ? optionText(current) : placeholder ?? ""}</span>
-        <span className="cs-caret" aria-hidden>▾</span>
-      </button>
-      {open && anchor && createPortal(
-        <div
-          ref={menuRef}
-          className="cs-menu"
-          role="listbox"
-          style={anchor}
-        >
-          {options.map((o) => (
-            <div
-              key={String(o.value)}
-              role="option"
-              aria-selected={o.value === value}
-              className={`cs-opt ${o.value === value ? "active" : ""}`}
-              onClick={() => { onChange(o.value); setOpen(false); }}
-            >
-              {o.detail ? <><span className="cs-opt-label">{o.label}</span><span className="cs-opt-detail">{o.detail}</span></> : o.label}
-            </div>
-          ))}
-        </div>,
-        document.body,
+    <ControlField label={label}>
+      {(captionId) => (
+        <div className={`cs ${open ? "cs-open" : ""}`}>
+          <button
+            ref={triggerRef}
+            type="button"
+            className="cs-trigger"
+            role="combobox"
+            aria-labelledby={captionId}
+            aria-expanded={open}
+            aria-controls={open ? menuId : undefined}
+            aria-activedescendant={activeIndex === null ? undefined : `${menuId}-${activeIndex}`}
+            disabled={options.length === 0}
+            onClick={() => setActiveIndex(open ? null : Math.max(0, selectedIndex))}
+            onKeyDown={onKeyDown}
+            onBlur={(event) => { if (event.relatedTarget) setActiveIndex(null); }}
+            title={valueText}
+          >
+            <span className="cs-value">{valueText}</span>
+            <span className="cs-caret" aria-hidden>▾</span>
+          </button>
+          {open && createPortal(
+            <div ref={menuRef} id={menuId} className="cs-menu" role="listbox" aria-labelledby={captionId} style={anchor}>
+              {options.map((option, index) => (
+                <div
+                  key={String(option.value)}
+                  id={`${menuId}-${index}`}
+                  role="option"
+                  aria-selected={option.value === value}
+                  data-highlighted={index === activeIndex || undefined}
+                  className={`cs-opt ${option.value === value ? "active" : ""}`}
+                  title={optionText(option)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(option)}
+                >
+                  <span className="cs-opt-label">{option.label}</span>
+                  {option.detail && <span className="cs-opt-detail">{option.detail}</span>}
+                </div>
+              ))}
+            </div>,
+            document.body,
+          )}
+        </div>
       )}
-    </div>
+    </ControlField>
   );
 }
 
@@ -2764,16 +2821,11 @@ function SelectField<T extends string | number>({
   options: readonly T[];
   format?: (v: T) => string;
 }) {
-  const opts: CSOption<T>[] = options.map((o) => ({
-    value: o,
-    label: format ? format(o) : String(o),
+  const opts: CSOption<T>[] = options.map((option) => ({
+    value: option,
+    label: format ? format(option) : String(option),
   }));
-  return (
-    <label>
-      <span className="lbl">{label}</span>
-      <CSSelect value={value} options={opts} onChange={onChange} />
-    </label>
-  );
+  return <CSSelect label={label} value={value} options={opts} onChange={onChange} />;
 }
 
 function Metric({ label, value, accent, running }: { label: string; value: string; accent?: boolean; running?: boolean }) {
@@ -3663,14 +3715,11 @@ function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
         <div className="dialog-body">
           {rows.length === 0 ? (
             <>
-              <label>
-                <span className="lbl">{tr("Default type (used when a line has no scheme)")}</span>
-                <select value={kind} onChange={(e) => setKind(e.target.value as ProxyEntry["kind"])}>
+              <NativeSelectField label={tr("Default type (used when a line has no scheme)")} value={kind} onChange={(e) => setKind(e.target.value as ProxyEntry["kind"])}>
                   <option value="socks5">SOCKS5</option>
                   <option value="http">HTTP</option>
                   <option value="https">HTTPS</option>
-                </select>
-              </label>
+              </NativeSelectField>
               <label>
                 <span className="lbl">{tr("Paste one proxy per line")}</span>
                 <textarea
@@ -3850,12 +3899,9 @@ function ProxyEditor({ initial, onClose }: { initial: ProxyEntry; onClose: () =>
         <div className="dialog-body">
           <Field label={tr("Name")} value={p.name} onChange={(v: string) => setP({ ...p, name: v })} error={nameError} />
           <div className="form-row">
-            <label>
-              <span className="lbl">{tr("Type")}</span>
-              <select value={p.kind} onChange={(e) => setP({ ...p, kind: e.target.value as ProxyEntry["kind"] })}>
+            <NativeSelectField label={tr("Type")} value={p.kind} onChange={(e) => setP({ ...p, kind: e.target.value as ProxyEntry["kind"] })}>
                 <option value="socks5">SOCKS5</option><option value="http">HTTP</option><option value="https">HTTPS</option>
-              </select>
-            </label>
+            </NativeSelectField>
             <Field label={tr("Country")} value={p.country} onChange={(v: string) => setP({ ...p, country: v })} />
           </div>
           <div className="form-row">
@@ -4639,41 +4685,35 @@ function SettingsView({ workspaceBackup }: { workspaceBackup: ReturnType<typeof 
         <div className="card settings-card">
           <h3>{tr("Proxy geo checker")}</h3>
           <p className="muted">{tr("Preferred public IP geolocation provider. If it fails or responds slowly, other providers are queried within the same five-second budget.")}</p>
-          <label>
-            <span className="lbl">{tr("Preferred provider")}</span>
-            <select value={s.geo_checker ?? "ipwho.is"} onChange={(e) => setS({ ...s, geo_checker: e.target.value })}>
-              <option value="ipwho.is">{tr("ipwho.is (1k/day, HTTPS)")}</option>
-              <option value="geojs.io">{tr("geojs.io (no rate limits, HTTPS)")}</option>
-              <option value="country.is">{tr("country.is (10 req/s, HTTPS)")}</option>
-              <option value="bigdatacloud.com">{tr("BigDataCloud (client-side fair use, HTTPS)")}</option>
-              <option value="freeipapi.com">{tr("freeipapi.com (60 req/min, HTTPS)")}</option>
-              <option value="ipapi.is">{tr("ipapi.is (1k/day, HTTPS)")}</option>
-            </select>
-          </label>
+          <NativeSelectField label={tr("Preferred provider")} value={s.geo_checker ?? "ipwho.is"} onChange={(e) => setS({ ...s, geo_checker: e.target.value })}>
+            <option value="ipwho.is">{tr("ipwho.is (1k/day, HTTPS)")}</option>
+            <option value="geojs.io">{tr("geojs.io (no rate limits, HTTPS)")}</option>
+            <option value="country.is">{tr("country.is (10 req/s, HTTPS)")}</option>
+            <option value="bigdatacloud.com">{tr("BigDataCloud (client-side fair use, HTTPS)")}</option>
+            <option value="freeipapi.com">{tr("freeipapi.com (60 req/min, HTTPS)")}</option>
+            <option value="ipapi.is">{tr("ipapi.is (1k/day, HTTPS)")}</option>
+          </NativeSelectField>
         </div>
 
       <div className="card settings-card">
         <h3>{tr("Screen resolution")}</h3>
         <p className="muted">
           <strong>{tr("From fingerprint")}</strong>  {tr("reports the screen carried in the bound profile (recommended for anti-detect coherence).")} <strong>  {tr("Real")}</strong>  {tr("lets ShardX expose the host monitor's actual size.")} </p>
-        <label>
-          <span className="lbl">{tr("Mode")}</span>
-          <select
+          <NativeSelectField
+            label={tr("Mode")}
             value={s.screen_resolution_mode ?? "fingerprint"}
             onChange={(e) => setS({ ...s, screen_resolution_mode: e.target.value })}
           >
             <option value="fingerprint">{tr("From fingerprint")}</option>
             <option value="real">{tr("Real (host monitor)")}</option>
-          </select>
-        </label>
+          </NativeSelectField>
       </div>
 
       <div className="card settings-card">
         <h3>{tr("Download proxy")}</h3>
         <p className="muted">{tr("Used only for the launcher's own downloads (portable runtime and default extensions). Launched browsers keep their direct connection or bound proxy and never follow the Windows system proxy.")}</p>
-        <label>
-          <span className="lbl">{tr("Mode")}</span>
-          <select
+          <NativeSelectField
+            label={tr("Mode")}
             value={s.download_proxy === "direct" ? "direct" : s.download_proxy === "system" || !s.download_proxy ? "system" : "custom"}
             onChange={(e) => {
               const mode = e.target.value;
@@ -4684,8 +4724,7 @@ function SettingsView({ workspaceBackup }: { workspaceBackup: ReturnType<typeof 
             <option value="system">{tr("Follow Windows system proxy")}</option>
             <option value="direct">{tr("Direct connection")}</option>
             <option value="custom">{tr("Custom proxy")}</option>
-          </select>
-        </label>
+          </NativeSelectField>
         {s.download_proxy !== "system" && s.download_proxy !== "direct" && (
           <label>
             <span className="lbl">{tr("Proxy URL")}</span>

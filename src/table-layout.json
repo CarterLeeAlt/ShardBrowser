@@ -1,6 +1,8 @@
 {
   "sidebarWidth": 216,
   "minimumSidePadding": 10,
+  "maximumSidePadding": 24,
+  "editorMinWidth": 1174,
   "scrollbarWidth": 10,
   "tableBorder": 1,
   "columnGap": 8,
