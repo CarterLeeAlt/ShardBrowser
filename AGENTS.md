@@ -24,9 +24,9 @@
 ## 工具链与清理
 
 - 编译、测试和依赖安装只能使用仓库内 `.cache/` 的 Node、Rust、Python、Cargo 与 npm 缓存；不得回退到用户级或系统级开发工具链。
-- 代理自行创建的临时测试目录放在项目 `.tmp/`；验证结束后，先确认目标路径和内容，再使用 Windows 回收站 API 清理。禁止使用 `rm`、`del` 或 `Remove-Item` 永久删除。
+- 代理自行创建的普通临时测试目录放在项目 `.tmp/`；**例外**：`ShardX Launcher.exe` 启动时强校验所在路径的各级目录名只能包含 ASCII 字母、数字、空格、连字符（`-`）和下划线（`_`），禁止含 `.` 或非 ASCII 字符（见 `src-tauri/src/startup_path.rs`）。凡是要实际运行 `ShardX Launcher.exe` 的本地验收（如执行 `scripts/check-release-runtime.mjs` 验证便携版或自包含包），**严禁把解包/运行目录放在 `.tmp/` 或任何含 `.` 的路径下**，须使用仓库根下无点号临时目录（如 `release-acceptance/`、`portable-acceptance/`，与 `.github/workflows/release.yml` 一致）。验证结束后，上述临时目录均须先确认目标路径和内容，再使用 Windows 回收站 API 清理，不得纳入提交；禁止使用 `rm`、`del` 或 `Remove-Item` 永久删除。
 - 用户要求清理本项目时，默认按“只保留纯净 Git 源码”执行：先确保改动已提交，再用 `git status --ignored -s` 核对，将未追踪的临时目录、构建产物、依赖与本地工具链缓存全部移入回收站（不得改动任何 Git 追踪文件）：
-  - 临时与缓存目录：`.tmp/`、`.cache/`、`coverage/`、`.pytest_cache/`、`.mypy_cache/`、`__pycache__/`、`*.tsbuildinfo`
+  - 临时与缓存目录：`.tmp/`、`release-acceptance/`、`portable-acceptance/`、`.cache/`、`coverage/`、`.pytest_cache/`、`.mypy_cache/`、`__pycache__/`、`*.tsbuildinfo`
   - 构建与运行产物：`dist/`、`dist-ssr/`、`src-tauri/target/`、`src-tauri/gen/`、`sdks/python/build/`、`ShardX-Windows/`
   - 依赖目录：根 `node_modules/`、SDK `node_modules/`、SDK `dist/`、`mcp/node_modules/`
   - **必须保留**：未跟踪的 `.zcode/` 以及 `.env` / `.env.*` 等本地密钥与环境配置。
