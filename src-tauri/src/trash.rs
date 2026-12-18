@@ -288,6 +288,7 @@ fn purge_locked(ids: &[String]) -> Result<usize> {
             .exists()
         {
             crate::taskbar_icon::remove_profile_launchers(&entry.profile_id);
+            crate::extensions::remove_profile_runtime(&entry.profile_id);
         }
         fs::remove_dir_all(pending)?;
     }

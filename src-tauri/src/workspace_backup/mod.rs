@@ -241,6 +241,13 @@ fn is_browser_extension(parts: &[&str]) -> bool {
     )
 }
 
+fn is_generated_extension_index(parts: &[&str]) -> bool {
+    matches!(
+        parts,
+        ["extensions", _, rest @ ..] if extensions::is_generated_indexed_ruleset_parts(rest)
+    )
+}
+
 fn idle() -> Result<()> {
     process::ensure_lease_recovery_complete()?;
     operations::ensure_runtime_available()?;
@@ -386,16 +393,24 @@ pub(crate) fn export(path: PathBuf, folders: Vec<String>) -> Result<Summary> {
         for id in selected_extensions {
             extensions::validate_id(&id)?;
             let source = library.join(&id);
-            if extensions::read_entry(&id, &source).is_ok() {
-                for file in extensions::tree_files(&source)? {
-                    let name = backup::archive_relative_path(&file)?;
-                    append_file(
-                        &mut archive,
-                        &source.join(file),
-                        &format!("extensions/{id}/{name}"),
-                        &mut data_size,
-                    )?;
+            match extensions::read_entry(&id, &source) {
+                Ok(_) => {
+                    for file in extensions::tree_files(&source)? {
+                        let name = backup::archive_relative_path(&file)?;
+                        append_file(
+                            &mut archive,
+                            &source.join(file),
+                            &format!("extensions/{id}/{name}"),
+                            &mut data_size,
+                        )?;
+                    }
                 }
+                Err(error) if extensions::is_transient_io_error(&error) => {
+                    return Err(error).with_context(|| {
+                        format!("Unable to read extension {id} while exporting workspace backup")
+                    });
+                }
+                Err(_) => {}
             }
         }
         (summary, ids, reservation)
@@ -536,10 +551,11 @@ fn inspect_archive(
             "Workspace backup exceeds the size limit"
         );
         // The preview needs extension packages and key metadata, but not browser databases.
-        // Authenticate legacy templates and browser-installed extension files without staging them.
+        // Authenticate legacy templates, generated DNR indexes, and browser-installed extension
+        // files without staging them.
         let target = stage
             .filter(|stage| {
-                parts[0] == "extensions"
+                (parts[0] == "extensions" && !is_generated_extension_index(&parts))
                     || matches!(parts.as_slice(), ["user-data", _, file]
                         if kind.is_file() && file.eq_ignore_ascii_case("Local State"))
                     || (stage.include_workspace_data
@@ -1253,6 +1269,61 @@ pub(crate) mod tests {
                 .to_string_lossy()
                 .starts_with("workspace-restore-")));
         }
+    }
+
+    #[test]
+    fn restore_skips_legacy_generated_extension_indexes_in_archive() {
+        let (test, path, extension_id) = fixture();
+        let _file = Scratch(path.clone());
+        let summary = export(path.clone(), Vec::new()).unwrap();
+        let legacy_path = test.root.join(format!("legacy.{EXTENSION}"));
+        let _legacy_file = Scratch(legacy_path.clone());
+        // Build a valid archive that also carries a legacy generated_indexed_rulesets entry.
+        let mut reader = tar::Archive::new(
+            crypto::Decrypt::new(BufReader::new(File::open(&path).unwrap())).unwrap(),
+        );
+        let out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&legacy_path)
+            .unwrap();
+        let mut builder =
+            tar::Builder::new(crypto::Encrypt::new(BufWriter::new(out_file)).unwrap());
+        for item in reader.entries().unwrap() {
+            let mut item = item.unwrap();
+            let name = std::str::from_utf8(&item.path_bytes()).unwrap().to_owned();
+            let mut data = Vec::new();
+            io::Read::read_to_end(&mut item, &mut data).unwrap();
+            let is_dir = item.header().entry_type().is_dir();
+            append(
+                &mut builder,
+                &name,
+                is_dir,
+                data.len() as u64,
+                data.as_slice(),
+            )
+            .unwrap();
+        }
+        let legacy_entry =
+            format!("extensions/{extension_id}/_metadata/generated_indexed_rulesets/_ruleset1");
+        append(
+            &mut builder,
+            &legacy_entry,
+            false,
+            12,
+            b"legacy index".as_slice(),
+        )
+        .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        move_live_to_fixture(&test.root);
+        let preview = inspect(legacy_path.clone()).unwrap();
+        restore(legacy_path, summary.id, &preview.confirmation).unwrap();
+        let installed = test.root.join("extensions").join(&extension_id);
+        assert!(installed.join("manifest.json").is_file());
+        assert!(!installed
+            .join("_metadata/generated_indexed_rulesets")
+            .exists());
     }
 
     #[test]

@@ -599,6 +599,7 @@ pub(crate) fn recover_interrupted_operations_locked() -> Result<()> {
                 commit_quarantined_delete(targets)?;
                 for target in targets {
                     crate::taskbar_icon::remove_profile_launchers(&target.profile_id);
+                    crate::extensions::remove_profile_runtime(&target.profile_id);
                 }
             } else {
                 restore_delete_targets(targets)?;
@@ -659,6 +660,7 @@ fn delete_targets_transactionally(targets: Vec<ProfileDeleteTarget>) -> Result<(
     clear_operation()?;
     for target in targets {
         crate::taskbar_icon::remove_profile_launchers(&target.profile_id);
+        crate::extensions::remove_profile_runtime(&target.profile_id);
     }
     Ok(())
 }

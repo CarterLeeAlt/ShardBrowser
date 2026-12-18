@@ -7,8 +7,8 @@ use crate::{download, extensions, settings, store};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 
@@ -33,6 +33,10 @@ pub(crate) fn default_label(id: &str) -> Option<&'static str> {
         .iter()
         .find(|entry| entry.id == id)
         .map(|entry| entry.label)
+}
+
+pub(crate) fn is_default_extension(id: &str) -> bool {
+    default_label(id).is_some()
 }
 
 struct CatalogEntry {
@@ -76,9 +80,13 @@ enum EntryOutcome {
 }
 
 static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static LAST: OnceLock<Mutex<Option<SyncStatus>>> = OnceLock::new();
+static LAST: OnceLock<Mutex<Option<Arc<SyncStatus>>>> = OnceLock::new();
 
 pub fn last_status() -> Option<SyncStatus> {
+    last_status_snapshot().as_deref().cloned()
+}
+
+fn last_status_snapshot() -> Option<Arc<SyncStatus>> {
     LAST.get_or_init(|| Mutex::new(None))
         .lock()
         .ok()
@@ -86,21 +94,46 @@ pub fn last_status() -> Option<SyncStatus> {
 }
 
 pub async fn sync(force: bool) -> SyncStatus {
+    let previous = last_status_snapshot();
     let _guard = match SYNC_LOCK.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
             let guard = SYNC_LOCK.lock().await;
-            if let Some(status) = last_status().filter(|status| !force || !status.throttled) {
-                return status;
+            if let Some(status) = last_status_snapshot().filter(|status| {
+                previous
+                    .as_ref()
+                    .is_none_or(|before| !Arc::ptr_eq(before, status))
+                    && (!force || !status.throttled)
+            }) {
+                return (*status).clone();
             }
             guard
         }
     };
     let status = sync_inner(force).await;
     if let Ok(mut last) = LAST.get_or_init(|| Mutex::new(None)).lock() {
-        *last = Some(status.clone());
+        *last = Some(Arc::new(status.clone()));
     }
     status
+}
+
+fn should_throttle<'a>(
+    force: bool,
+    state: &State,
+    now: u64,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let all_healthy = ids.into_iter().all(locally_healthy);
+    !force
+        && all_healthy
+        && state
+            .checked_at
+            .is_some_and(|at| now.saturating_sub(at) < CHECK_INTERVAL_SECS)
+        && state.pending_profiles.is_empty()
+}
+
+fn locally_healthy(id: &str) -> bool {
+    matches!(extensions::installed_version(id), Ok(Some(_)))
 }
 
 async fn sync_inner(force: bool) -> SyncStatus {
@@ -120,12 +153,7 @@ async fn sync_inner(force: bool) -> SyncStatus {
         }
     };
     let now = epoch();
-    if !force
-        && state
-            .checked_at
-            .is_some_and(|at| now.saturating_sub(at) < CHECK_INTERVAL_SECS)
-        && state.pending_profiles.is_empty()
-    {
+    if should_throttle(force, &state, now, CATALOG.iter().map(|entry| entry.id)) {
         status.throttled = true;
         status.checked_at = state.checked_at;
         return status;
@@ -159,7 +187,7 @@ async fn sync_inner(force: bool) -> SyncStatus {
     }
 
     for entry in CATALOG {
-        match sync_entry(&client, entry, &prodversion, &downloads).await {
+        match sync_entry(&client, entry, &prodversion, &downloads, false).await {
             Ok(EntryOutcome::Installed(version)) => {
                 status.installed.push(format!("{} {version}", entry.label));
             }
@@ -235,30 +263,81 @@ async fn sync_inner(force: bool) -> SyncStatus {
     status
 }
 
+pub(crate) async fn repair_for_launch(ids: &[String]) -> Result<()> {
+    let selected: Vec<_> = CATALOG
+        .iter()
+        .filter(|entry| ids.iter().any(|id| id == entry.id) && !locally_healthy(entry.id))
+        .collect();
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let _guard = SYNC_LOCK.lock().await;
+    let damaged: Vec<_> = selected
+        .into_iter()
+        .filter(|entry| !locally_healthy(entry.id))
+        .collect();
+    if damaged.is_empty() {
+        return Ok(());
+    }
+    let settings = settings::load()?;
+    let client = download::client(&settings, Duration::from_secs(10), Duration::from_secs(60))
+        .context("Download proxy")?;
+    let prodversion = crate::runtime::engine_version_for_downloads();
+    let downloads = store::config_root()?.join("extension-downloads");
+    for entry in damaged {
+        sync_entry(&client, entry, &prodversion, &downloads, true)
+            .await
+            .with_context(|| format!("Repair default extension {}", entry.label))?;
+        crate::notify_store_changed("extensions");
+    }
+    Ok(())
+}
+
+struct DownloadedPackage(PathBuf);
+
+impl Drop for DownloadedPackage {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "[extensions] download cleanup remains pending at {}: {error}",
+                    self.0.display()
+                );
+            }
+        }
+    }
+}
+
 async fn sync_entry(
     client: &reqwest::Client,
     entry: &CatalogEntry,
     prodversion: &str,
     downloads: &Path,
+    allow_launching_profiles: bool,
 ) -> Result<EntryOutcome> {
     let info = fetch_update_check(client, entry.id, prodversion).await?;
-    if let Some(installed) = extensions::installed_version(entry.id)? {
+    let installed = extensions::installed_version(entry.id).ok().flatten();
+    if let Some(installed) = &installed {
         // Never downgrade a newer locally installed build to the store version.
-        if installed == info.version || version_is_newer(&installed, &info.version) {
-            return Ok(EntryOutcome::Unchanged(installed));
+        if !version_is_newer(&info.version, installed) {
+            return Ok(EntryOutcome::Unchanged(installed.clone()));
         }
     }
-    tokio::fs::create_dir_all(downloads).await?;
-    let package = downloads.join(format!("{}-{}.crx", entry.id, uuid::Uuid::new_v4()));
-    if let Err(error) = download_verified(client, &info, &package).await {
-        let _ = tokio::fs::remove_file(&package).await;
-        return Err(error);
-    }
-    let id = entry.id.to_string();
-    let path = package.clone();
-    let outcome = tokio::task::spawn_blocking(move || extensions::upsert(&id, &path)).await;
-    let _ = tokio::fs::remove_file(&package).await;
-    Ok(match outcome?? {
+    tokio::fs::create_dir_all(downloads)
+        .await
+        .with_context(|| format!("Create {}", downloads.display()))?;
+    let package =
+        DownloadedPackage(downloads.join(format!("{}-{}.crx", entry.id, uuid::Uuid::new_v4())));
+    download_verified(client, &info, &package.0).await?;
+    let id = entry.id;
+    let outcome = if allow_launching_profiles {
+        // Finish publishing while the launch reservation still belongs to this
+        // caller. Cancelling the network future must not detach this commit.
+        extensions::upsert_with_options(id, &package.0, true)?
+    } else {
+        tokio::task::spawn_blocking(move || extensions::upsert(id, &package.0)).await??
+    };
+    Ok(match outcome {
         extensions::UpsertOutcome::Installed(version) => EntryOutcome::Installed(version),
         extensions::UpsertOutcome::Unchanged(version) => EntryOutcome::Unchanged(version),
         extensions::UpsertOutcome::Replaced { from, to } => EntryOutcome::Updated { from, to },
@@ -422,7 +501,7 @@ async fn clear_downloads(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn version_is_newer(left: &str, right: &str) -> bool {
+pub(crate) fn version_is_newer(left: &str, right: &str) -> bool {
     let parse = |value: &str| -> Vec<u64> {
         value
             .split('.')
@@ -470,16 +549,40 @@ mod tests {
         assert!(futures_util::poll!(&mut waiting).is_pending());
 
         let state = LAST.get_or_init(|| Mutex::new(None));
-        let previous = state.lock().unwrap().replace(SyncStatus {
+        let previous = state.lock().unwrap().replace(Arc::new(SyncStatus {
             checked_at: Some(123),
             ..SyncStatus::default()
-        });
+        }));
         drop(guard);
 
         let completed = waiting.await;
         *state.lock().unwrap() = previous;
         assert_eq!(completed.checked_at, Some(123));
         assert!(completed.failures.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_catalog_package_bypasses_the_check_interval() {
+        let test = store::TestStore::new();
+        let fixture = extensions::tests::fixture(&test.root.join("catalog"));
+        let catalog = [fixture.id.as_str()];
+        let state = State {
+            checked_at: Some(10),
+            ..State::default()
+        };
+        let now = 11;
+        assert!(should_throttle(false, &state, now, catalog));
+        assert!(!should_throttle(true, &state, now, catalog));
+        assert!(!should_throttle(
+            false,
+            &state,
+            10 + CHECK_INTERVAL_SECS,
+            catalog
+        ));
+        let package = extensions::path_for(catalog[0]).unwrap();
+        std::fs::remove_file(package.join("worker.js")).unwrap();
+        assert!(!should_throttle(false, &state, now, catalog));
+        assert!(!should_throttle(false, &state, now, [CATALOG[0].id]));
     }
 
     // Neutral values: production code never pins a version or checksum.

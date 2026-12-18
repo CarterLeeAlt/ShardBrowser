@@ -43,7 +43,33 @@ pub async fn launch_profile(
     let bin = resolve_binary()?;
     let mut stored = profile::load_raw(profile_id)?;
     crate::portable_login::prepare_launch(profile_id, stored.meta.temporary)?;
-    let extension_paths = crate::extensions::load_paths(&stored.meta.extensions)?;
+    let validate_extensions = || -> Result<()> {
+        let _guard = process::lock_profile_resources()?;
+        crate::extensions::load_paths(&stored.meta.extensions)?;
+        Ok(())
+    };
+    if validate_extensions().is_err() {
+        let damaged_defaults: Vec<_> = stored
+            .meta
+            .extensions
+            .iter()
+            .filter(|id| {
+                crate::extension_sync::is_default_extension(id)
+                    && !matches!(crate::extensions::installed_version(id), Ok(Some(_)))
+            })
+            .cloned()
+            .collect();
+        if !damaged_defaults.is_empty() {
+            eprintln!(
+                "[extensions] repairing default extensions before launching {profile_id}: {}",
+                damaged_defaults.join(", ")
+            );
+            launch_reservation
+                .wait(crate::extension_sync::repair_for_launch(&damaged_defaults))
+                .await?;
+        }
+        validate_extensions()?;
+    }
     // Older editor builds reconstructed an existing profile from its donor
     // fingerprint whenever an unrelated field such as NAME changed. That
     // restored the donor's fixed screen/window dimensions and made Chromium's
@@ -190,6 +216,8 @@ pub async fn launch_profile(
 
     // Prepare files only after the bound proxy passes preflight.
     let udd = profile::user_data_dir(profile_id)?;
+    let extension_paths =
+        crate::extensions::prepare_profile_load_paths(profile_id, &stored.meta.extensions, &udd)?;
     if let Some(enabled) = raw
         .get("navigator")
         .and_then(|nav| nav.get("do_not_track"))

@@ -1865,6 +1865,11 @@ pub fn run() {
             if let Err(error) = workspace_backup::cleanup_interrupted_stage() {
                 eprintln!("[launcher] workspace restore staging cleanup failed: {error:#}");
             }
+            if lease_recovery_completed {
+                if let Err(error) = extensions::recover_and_cleanup_on_startup() {
+                    eprintln!("[extensions] startup recovery failed: {error:#}");
+                }
+            }
 
             // Keep stored proxy information fresh while the launcher remains
             // running (including when its window is hidden to the tray).
