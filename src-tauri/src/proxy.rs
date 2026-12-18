@@ -1633,33 +1633,150 @@ mod bulk_import_tests {
 
 // ---- UDP probe (SOCKS5 UDP_ASSOCIATE; RFC 1928 §7) ----
 
-/// Resolve a public STUN server to IPv4 (probe target for the UDP relay).
-async fn resolve_stun_ipv4() -> Result<(std::net::Ipv4Addr, u16)> {
-    const HOSTS: &[&str] = &[
-        "stun.l.google.com:19302",
-        "stun1.l.google.com:19302",
-        "stun.cloudflare.com:3478",
-    ];
-    for h in HOSTS {
-        if let Ok(addrs) = tokio::net::lookup_host(*h).await {
-            for a in addrs {
-                if let std::net::IpAddr::V4(v4) = a.ip() {
-                    return Ok((v4, a.port()));
-                }
-            }
+const STUN_TARGETS: [(&str, u16); 3] = [
+    ("stun.l.google.com", 19302),
+    ("stun1.l.google.com", 19302),
+    ("stun.cloudflare.com", 3478),
+];
+const STUN_BINDING_REQUEST: [u8; 2] = [0x00, 0x01];
+const STUN_BINDING_SUCCESS_RESPONSE: [u8; 2] = [0x01, 0x01];
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+const UDP_PROBE_TARGET_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+fn build_socks5_udp_stun_packet(host: &str, port: u16, txid: &[u8; 12]) -> Result<Vec<u8>> {
+    let host_bytes = host.as_bytes();
+    anyhow::ensure!(
+        !host_bytes.is_empty() && host_bytes.len() <= u8::MAX as usize,
+        "invalid STUN target host length"
+    );
+    let mut pkt = Vec::with_capacity(7 + host_bytes.len() + 20);
+    // SOCKS5 UDP header: RSV(2)=0, FRAG=0, ATYP=DOMAIN(0x03), LEN, HOST, PORT.
+    // Sending the domain name avoids any host-side DNS lookup for the probe target.
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x03, host_bytes.len() as u8]);
+    pkt.extend_from_slice(host_bytes);
+    pkt.extend_from_slice(&port.to_be_bytes());
+    // STUN Binding Request (RFC 5389): type=0x0001, length=0, magic cookie, 12-byte txid.
+    pkt.extend_from_slice(&STUN_BINDING_REQUEST);
+    pkt.extend_from_slice(&[0x00, 0x00]);
+    pkt.extend_from_slice(&STUN_MAGIC_COOKIE);
+    pkt.extend_from_slice(txid);
+    Ok(pkt)
+}
+
+const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
+const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+
+fn has_valid_stun_mapped_address(attrs: &[u8]) -> bool {
+    let mut offset = 0usize;
+    let mut found_mapped = false;
+    while offset < attrs.len() {
+        if attrs.len() - offset < 4 {
+            return false;
         }
+        let attr_type = u16::from_be_bytes([attrs[offset], attrs[offset + 1]]);
+        let attr_len = usize::from(u16::from_be_bytes([attrs[offset + 2], attrs[offset + 3]]));
+        let value_start = offset + 4;
+        let Some(value_end) = value_start.checked_add(attr_len) else {
+            return false;
+        };
+        if value_end > attrs.len() {
+            return false;
+        }
+        let value = &attrs[value_start..value_end];
+        if matches!(
+            attr_type,
+            STUN_ATTR_XOR_MAPPED_ADDRESS | STUN_ATTR_MAPPED_ADDRESS
+        ) {
+            let valid_addr = match value.get(1) {
+                Some(0x01) => value.len() == 8,
+                Some(0x02) => value.len() == 20,
+                _ => false,
+            };
+            if !valid_addr {
+                return false;
+            }
+            found_mapped = true;
+        }
+        let padded_len = (attr_len + 3) & !3;
+        let Some(next) = value_start.checked_add(padded_len) else {
+            return false;
+        };
+        if next > attrs.len() {
+            return false;
+        }
+        offset = next;
     }
-    anyhow::bail!("no STUN server resolved to IPv4")
+    found_mapped
+}
+
+fn validate_socks5_udp_stun_reply(packet: &[u8], expected_txids: &[[u8; 12]]) -> bool {
+    if packet.len() < 4 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
+        return false;
+    }
+    let header_len = match packet[3] {
+        0x01 => 4 + 4 + 2,
+        0x04 => 4 + 16 + 2,
+        0x03 => {
+            let Some(&domain_len) = packet.get(4) else {
+                return false;
+            };
+            5 + usize::from(domain_len) + 2
+        }
+        _ => return false,
+    };
+    let Some(payload) = packet.get(header_len..) else {
+        return false;
+    };
+    if payload.len() < 20 {
+        return false;
+    }
+    let declared_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+    if declared_len % 4 != 0 || payload.len() != 20 + declared_len {
+        return false;
+    }
+    payload[0..2] == STUN_BINDING_SUCCESS_RESPONSE
+        && payload[4..8] == STUN_MAGIC_COOKIE
+        && expected_txids
+            .iter()
+            .any(|expected| payload[8..20] == expected[..])
+        && has_valid_stun_mapped_address(&payload[20..])
 }
 
 pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
     credentials_available(entry)?;
-    tokio::time::timeout(PROXY_TEST_TIMEOUT, probe_udp_inner(entry))
-        .await
-        .context(PROXY_TEST_TIMEOUT_ERROR)?
+    probe_udp_with_targets(
+        entry,
+        &STUN_TARGETS,
+        UDP_PROBE_TARGET_TIMEOUT,
+        PROXY_TEST_TIMEOUT,
+    )
+    .await
 }
 
-async fn probe_udp_inner(entry: &ProxyEntry) -> Result<u128> {
+async fn probe_udp_with_targets(
+    entry: &ProxyEntry,
+    targets: &[(&str, u16)],
+    per_target_timeout: std::time::Duration,
+    overall_timeout: std::time::Duration,
+) -> Result<u128> {
+    use tokio::time::Instant;
+    let started = Instant::now();
+    let deadline = started + overall_timeout;
+    tokio::time::timeout_at(
+        deadline,
+        probe_udp_until_deadline(entry, targets, per_target_timeout, started, deadline),
+    )
+    .await
+    .context(PROXY_TEST_TIMEOUT_ERROR)?
+}
+
+async fn probe_udp_until_deadline(
+    entry: &ProxyEntry,
+    targets: &[(&str, u16)],
+    per_target_timeout: std::time::Duration,
+    started: tokio::time::Instant,
+    overall_deadline: tokio::time::Instant,
+) -> Result<u128> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpStream, UdpSocket};
     use tokio::time::Instant;
@@ -1667,7 +1784,7 @@ async fn probe_udp_inner(entry: &ProxyEntry) -> Result<u128> {
     if !matches!(entry.kind, ProxyKind::Socks5) {
         anyhow::bail!("UDP probe only supported for SOCKS5");
     }
-    let started = Instant::now();
+    anyhow::ensure!(!targets.is_empty(), "no STUN targets configured");
     let mut tcp = TcpStream::connect(format!("{}:{}", entry.host, entry.port))
         .await
         .context("connect failed")?;
@@ -1726,40 +1843,71 @@ async fn probe_udp_inner(entry: &ProxyEntry) -> Result<u128> {
             tcp.read_exact(&mut ip).await?;
             let mut p = [0u8; 2];
             tcp.read_exact(&mut p).await?;
-            SocketAddr::new(
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)),
-                u16::from_be_bytes(p),
-            )
+            let port = u16::from_be_bytes(p);
+            let v6 = std::net::Ipv6Addr::from(ip);
+            if v6.is_unspecified() {
+                let peer = tcp.peer_addr()?;
+                SocketAddr::new(peer.ip(), port)
+            } else {
+                SocketAddr::new(std::net::IpAddr::V6(v6), port)
+            }
         }
         _ => anyhow::bail!("unsupported ATYP in UDP reply"),
     };
 
-    // Probe with STUN binding request (DNS-port-53 often blocked, STUN passes).
-    let (stun_ip, stun_port) = resolve_stun_ipv4()
-        .await
-        .context("could not resolve a STUN server to probe UDP with")?;
-
-    let udp = UdpSocket::bind("0.0.0.0:0").await?;
+    let local_bind = if bind_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let udp = UdpSocket::bind(local_bind).await?;
     udp.connect(bind_addr).await?;
-    let mut pkt: Vec<u8> = Vec::with_capacity(32);
-    // SOCKS5 UDP header: RSV(2)=0, FRAG=0, ATYP=IPv4, DST=<stun>, PORT.
-    pkt.extend_from_slice(&[0, 0, 0, 0x01]);
-    pkt.extend_from_slice(&stun_ip.octets());
-    pkt.extend_from_slice(&stun_port.to_be_bytes());
-    // STUN Binding Request (RFC 5389): type=0x0001, magic 0x2112A442, 12B txid.
-    let mut stun = vec![0x00u8, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42];
-    stun.extend_from_slice(&uuid::Uuid::new_v4().as_bytes()[..12]);
-    pkt.extend_from_slice(&stun);
-    udp.send(&pkt).await?;
 
-    let mut buf = vec![0u8; 1500];
-    let n = udp.recv(&mut buf).await?;
-    if n < 20 {
-        anyhow::bail!("UDP reply too short");
+    let mut buf = [0u8; 1500];
+    let mut pending_txids = Vec::with_capacity(targets.len());
+    let mut last_error = anyhow::anyhow!("no valid STUN binding response received");
+    for (index, &(host, port)) in targets.iter().enumerate() {
+        let mut txid = [0u8; 12];
+        txid.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..12]);
+        pending_txids.push(txid);
+        let pkt = build_socks5_udp_stun_packet(host, port, &txid)?;
+        udp.send(&pkt).await?;
+
+        let is_last = index + 1 == targets.len();
+        let target_deadline = if is_last {
+            overall_deadline
+        } else {
+            (Instant::now() + per_target_timeout).min(overall_deadline)
+        };
+        let mut saw_unexpected = false;
+        loop {
+            match tokio::time::timeout_at(target_deadline, udp.recv(&mut buf)).await {
+                Ok(Ok(n)) => {
+                    if validate_socks5_udp_stun_reply(&buf[..n], &pending_txids) {
+                        // RFC 1928: dropping TCP control tears down the relay; keep it alive until verified.
+                        drop(tcp);
+                        return Ok(started.elapsed().as_millis());
+                    }
+                    saw_unexpected = true;
+                }
+                Ok(Err(error)) => {
+                    last_error = anyhow::Error::from(error)
+                        .context(format!("UDP recv failed for {host}:{port}"));
+                    break;
+                }
+                Err(_) => {
+                    last_error = if saw_unexpected {
+                        anyhow::anyhow!("unexpected UDP payload from {host}:{port}")
+                    } else {
+                        anyhow::anyhow!("STUN probe timed out for {host}:{port}")
+                    };
+                    break;
+                }
+            }
+        }
     }
-    // RFC 1928: dropping TCP control tears down the relay; keep it alive.
     drop(tcp);
-    Ok(started.elapsed().as_millis())
+    Err(last_error)
 }
 
 // ---- Geo lookup ----
@@ -1776,6 +1924,8 @@ pub struct GeoInfo {
     pub timezone: String,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_meters: Option<f64>,
     pub provider: String,
 }
 
@@ -2166,6 +2316,7 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 timezone: path_s(&body, &["timezone", "id"]),
                 latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
                 longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
+                accuracy_meters: None,
                 provider,
             }
         }
@@ -2179,6 +2330,9 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
             timezone: s(&body, "timezone"),
             latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
             longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
+            accuracy_meters: f(&body, "accuracy")
+                .filter(|km| km.is_finite() && *km > 0.0)
+                .map(|km| km * 1000.0),
             provider,
         },
         "country.is" => {
@@ -2195,6 +2349,9 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                     .filter(|value| (-90.0..=90.0).contains(value)),
                 longitude: path_f(&body, &["location", "longitude"])
                     .filter(|value| (-180.0..=180.0).contains(value)),
+                accuracy_meters: path_f(&body, &["location", "accuracy_radius"])
+                    .filter(|km| km.is_finite() && *km > 0.0)
+                    .map(|km| km * 1000.0),
                 provider,
             }
         }
@@ -2238,6 +2395,7 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 timezone,
                 latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
                 longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
+                accuracy_meters: None,
                 provider,
             }
         }
@@ -2262,6 +2420,7 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 timezone,
                 latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
                 longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
+                accuracy_meters: None,
                 provider,
             }
         }
@@ -2291,6 +2450,7 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                     .filter(|value| (-90.0..=90.0).contains(value)),
                 longitude: path_f(&body, &["location", "longitude"])
                     .filter(|value| (-180.0..=180.0).contains(value)),
+                accuracy_meters: None,
                 provider,
             }
         }
@@ -2374,6 +2534,8 @@ pub struct TestSnapshot {
     pub timezone: String,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_meters: Option<f64>,
     pub tcp_ms: Option<u128>,
     #[serde(default)]
     pub tcp_error: Option<String>,
@@ -2618,32 +2780,35 @@ async fn collect_test_snapshot(entry: &ProxyEntry) -> Result<TestSnapshot> {
     let geo_probe = geo_check(entry, None);
     let (tcp_res, udp_res, geo_res) = tokio::join!(probe(entry), udp_probe, geo_probe);
 
-    let (ip, country_code, country, region, city, isp, tz, lat, lng, provider) = match geo_res {
-        Ok(g) => (
-            g.ip.clone(),
-            g.country_code.clone(),
-            g.country.clone(),
-            g.region.clone(),
-            g.city.clone(),
-            g.isp.clone(),
-            g.timezone.clone(),
-            g.latitude,
-            g.longitude,
-            g.provider.clone(),
-        ),
-        _ => (
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            None,
-            None,
-            String::new(),
-        ),
-    };
+    let (ip, country_code, country, region, city, isp, tz, lat, lng, accuracy_meters, provider) =
+        match geo_res {
+            Ok(g) => (
+                g.ip.clone(),
+                g.country_code.clone(),
+                g.country.clone(),
+                g.region.clone(),
+                g.city.clone(),
+                g.isp.clone(),
+                g.timezone.clone(),
+                g.latitude,
+                g.longitude,
+                g.accuracy_meters,
+                g.provider.clone(),
+            ),
+            _ => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+                None,
+                String::new(),
+            ),
+        };
 
     Ok(TestSnapshot {
         first_seen: String::new(),
@@ -2657,6 +2822,7 @@ async fn collect_test_snapshot(entry: &ProxyEntry) -> Result<TestSnapshot> {
         timezone: tz,
         latitude: lat,
         longitude: lng,
+        accuracy_meters,
         tcp_error: tcp_res.as_ref().err().map(|error| error.to_string()),
         tcp_ms: tcp_res.ok(),
         udp_ms: udp_res
@@ -2784,6 +2950,7 @@ mod snapshot_tests {
             timezone: timezone.into(),
             latitude: None,
             longitude: None,
+            accuracy_meters: None,
             tcp_ms: None,
             tcp_error: None,
             udp_ms: None,
@@ -2920,6 +3087,7 @@ mod snapshot_tests {
                     timezone: "America/Los_Angeles".into(),
                     latitude: None,
                     longitude: None,
+                    accuracy_meters: None,
                     provider: provider.into(),
                 })
             },
@@ -2958,6 +3126,7 @@ mod snapshot_tests {
             timezone: "America/Chicago".into(),
             latitude: Some(37.751),
             longitude: Some(-97.822),
+            accuracy_meters: None,
             provider: "geojs.io".into(),
         };
         let complete = GeoInfo {
@@ -3086,5 +3255,159 @@ mod launch_tests {
         let error = check_for_launch(&entry, true).await.unwrap_err();
         assert!(error.to_string().contains("Cannot connect to proxy"));
         assert!(started.elapsed() < PROXY_TEST_TIMEOUT);
+    }
+
+    fn build_mock_stun_reply(txid: &[u8], include_xor_mapped: bool, trailing: &[u8]) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        if include_xor_mapped {
+            // XOR-MAPPED-ADDRESS (0x0020), len=8, reserved=0, family=IPv4(0x01), xport, xaddr.
+            attrs.extend_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            attrs.extend_from_slice(&8u16.to_be_bytes());
+            attrs.extend_from_slice(&[0x00, 0x01, 0x12, 0x34, 0x21, 0x12, 0xA4, 0x42]);
+        }
+        let mut reply = vec![0, 0, 0, 0x01, 127, 0, 0, 1];
+        reply.extend_from_slice(&19302u16.to_be_bytes());
+        reply.extend_from_slice(&STUN_BINDING_SUCCESS_RESPONSE);
+        reply.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+        reply.extend_from_slice(&STUN_MAGIC_COOKIE);
+        reply.extend_from_slice(txid);
+        reply.extend_from_slice(&attrs);
+        reply.extend_from_slice(trailing);
+        reply
+    }
+
+    async fn spawn_mock_socks5_udp_proxy<F, Fut>(
+        handler: F,
+    ) -> (ProxyEntry, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(tokio::net::UdpSocket) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = tcp_listener.local_addr().unwrap().port();
+        let udp_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_relay.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            stream.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut assoc = [0u8; 10];
+            stream.read_exact(&mut assoc).await.unwrap();
+            assert_eq!(assoc[0..4], [0x05, 0x03, 0x00, 0x01]);
+            let mut reply = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0];
+            reply.extend_from_slice(&udp_port.to_be_bytes());
+            stream.write_all(&reply).await.unwrap();
+
+            handler(udp_relay).await;
+            let mut eof = [0u8; 1];
+            let _ = stream.read(&mut eof).await;
+        });
+
+        let entry = ProxyEntry {
+            id: String::new(),
+            connection_version: Uuid::nil(),
+            name: "mock-socks5".into(),
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            username: String::new(),
+            password: String::new(),
+            credentials_unavailable: false,
+            protected_credentials: None,
+            country: String::new(),
+            notes: String::new(),
+        };
+        (entry, server)
+    }
+
+    fn assert_socks5_udp_stun_request(
+        datagram: &[u8],
+        expected_host: &str,
+        expected_port: u16,
+    ) -> [u8; 12] {
+        assert_eq!(&datagram[0..4], &[0x00, 0x00, 0x00, 0x03]);
+        let domain_len = usize::from(datagram[4]);
+        let domain = std::str::from_utf8(&datagram[5..5 + domain_len]).unwrap();
+        assert_eq!(domain, expected_host);
+        let dst_port = u16::from_be_bytes([datagram[5 + domain_len], datagram[6 + domain_len]]);
+        assert_eq!(dst_port, expected_port);
+        let stun_req = &datagram[7 + domain_len..];
+        assert_eq!(stun_req.len(), 20);
+        assert_eq!(&stun_req[0..2], &STUN_BINDING_REQUEST);
+        assert_eq!(&stun_req[2..4], &[0x00, 0x00]);
+        assert_eq!(&stun_req[4..8], &STUN_MAGIC_COOKIE);
+        stun_req[8..20].try_into().unwrap()
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_rejects_bad_txid_and_malformed_stun_replies() {
+        let (entry, server) = spawn_mock_socks5_udp_proxy(|udp_relay| async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = udp_relay.recv_from(&mut buf).await.unwrap();
+            let txid = assert_socks5_udp_stun_request(&buf[..n], "stun-probe.invalid", 19302);
+            // 1) Wrong txid, 2) Missing XOR-MAPPED-ADDRESS, 3) Well-formed trailing TLV beyond declared length.
+            let extra_tlv = [0x80, 0x22, 0x00, 0x04, b't', b'e', b's', b't'];
+            udp_relay
+                .send_to(&build_mock_stun_reply(&[0xAA; 12], true, &[]), peer)
+                .await
+                .unwrap();
+            udp_relay
+                .send_to(&build_mock_stun_reply(&txid, false, &[]), peer)
+                .await
+                .unwrap();
+            udp_relay
+                .send_to(&build_mock_stun_reply(&txid, true, &extra_tlv), peer)
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let error = probe_udp_with_targets(
+            &entry,
+            &[("stun-probe.invalid", 19302)],
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(250),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("unexpected UDP payload"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_accepts_late_valid_reply_from_earlier_target() {
+        let (entry, server) = spawn_mock_socks5_udp_proxy(|udp_relay| async move {
+            let mut buf = [0u8; 512];
+            let (n1, peer) = udp_relay.recv_from(&mut buf).await.unwrap();
+            let txid1 = assert_socks5_udp_stun_request(&buf[..n1], "first.invalid", 19302);
+
+            // Wait for the second target request, then pause past its nominal per-target window
+            // so the reply arrives during the remaining global deadline.
+            let (n2, _) = udp_relay.recv_from(&mut buf).await.unwrap();
+            let _txid2 = assert_socks5_udp_stun_request(&buf[..n2], "second.invalid", 3478);
+            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+
+            udp_relay
+                .send_to(&build_mock_stun_reply(&txid1, true, &[]), peer)
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let elapsed = probe_udp_with_targets(
+            &entry,
+            &[("first.invalid", 19302), ("second.invalid", 3478)],
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(elapsed < 2_000);
+        server.await.unwrap();
     }
 }

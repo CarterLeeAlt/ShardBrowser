@@ -916,7 +916,7 @@ textarea { resize: vertical; min-height: 60px; line-height: 1.5; }
   height: 22px;
 }
 
-.row-actions { display: flex; align-items: center; gap: 4px; justify-content: flex-end; }
+.row-actions { display: flex; align-items: center; gap: 4px; justify-content: flex-start; }
 :is(.t-cols, .p-cols) > .row-actions > .icon-btn {
   flex: 0 0 28px;
 }

@@ -127,6 +127,7 @@ pub async fn launch_profile(
                         timezone: snapshot.timezone,
                         latitude: snapshot.latitude,
                         longitude: snapshot.longitude,
+                        accuracy_meters: snapshot.accuracy_meters,
                         provider: snapshot.provider,
                     };
                 }
@@ -161,11 +162,13 @@ pub async fn launch_profile(
     }
     launch_reservation
         .wait(resolve_auto_fields(
+            profile_id,
             &mut raw,
             bound_proxy.as_ref(),
             session_geo.as_ref(),
         ))
         .await?;
+    align_speech_voices(&mut raw);
     if let Some((entry, geo)) = bound_proxy.as_ref().zip(session_geo.as_ref()) {
         if !geo.country_code.is_empty() {
             warnings.extend(profile::enforce_session_network_identity(
@@ -275,39 +278,14 @@ pub async fn launch_profile(
         .as_ref()
         .map(|geo| geo.ip.as_str())
         .filter(|ip| !ip.is_empty());
-    match webrtc_mode {
-        "block" => {
-            launch_args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
-            launch_args.push("--shardx-webrtc-policy=block".into());
-            eprintln!("[launcher] WebRTC blocked (servers stripped, relay-only, UDP off)");
-        }
-        "tcp_only" => {
-            launch_args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
-            launch_args.push("--shardx-webrtc-policy=tcp_only".into());
-            if let Some(ip) = proxy_public_ip {
-                launch_args.push(format!("--shardx-webrtc-public-ip={ip}").into());
-            }
-            eprintln!("[launcher] WebRTC: TCP-only (servers stripped, mDNS host only, UDP off)");
-        }
-        _ => {
-            if bound_proxy.is_none() {
-                // No proxy bound — let WebRTC use the host network natively
-                // (real IP shows in ICE candidates, which is what the user wants
-                // when they explicitly didn't bind a proxy).
-                eprintln!("[launcher] WebRTC auto -> native (no proxy bound)");
-            } else if !proxy_udp_ok {
-                launch_args
-                    .push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
-                launch_args.push("--shardx-webrtc-policy=tcp_only".into());
-                if let Some(ip) = proxy_public_ip {
-                    launch_args.push(format!("--shardx-webrtc-public-ip={ip}").into());
-                }
-                eprintln!("[launcher] WebRTC auto -> TCP-only (no proxied UDP available)");
-            } else {
-                eprintln!("[launcher] WebRTC auto -> through proxy UDP relay");
-            }
-        }
-    }
+    let (webrtc_args, webrtc_log) = webrtc_launch_args(
+        webrtc_mode,
+        bound_proxy.is_some(),
+        proxy_udp_ok,
+        proxy_public_ip,
+    );
+    launch_args.extend(webrtc_args);
+    eprintln!("{webrtc_log}");
 
     // Screen resolution mode: presence-only switch to use host monitor.
     if real_screen {
@@ -444,6 +422,467 @@ async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
 
 type BrowserConfig = serde_json::Map<String, serde_json::Value>;
 
+const WEBRTC_IP_HANDLING_DISABLE_NON_PROXIED_UDP: &str =
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp";
+const PROVIDER_GEO_ACCURACY_MIN_METERS: f64 = 1_000.0;
+const PROVIDER_GEO_ACCURACY_MAX_METERS: f64 = 20_000.0;
+const FALLBACK_GEO_ACCURACY_MIN_METERS: u64 = 1_500;
+const FALLBACK_GEO_ACCURACY_MAX_METERS: u64 = 5_000;
+
+fn webrtc_launch_args(
+    mode: &str,
+    has_proxy: bool,
+    proxy_udp_ok: bool,
+    proxy_public_ip: Option<&str>,
+) -> (Vec<OsString>, &'static str) {
+    let mut args = Vec::<OsString>::new();
+    match mode {
+        "block" => {
+            args.push(WEBRTC_IP_HANDLING_DISABLE_NON_PROXIED_UDP.into());
+            args.push("--shardx-webrtc-policy=block".into());
+            (
+                args,
+                "[launcher] WebRTC blocked (servers stripped, relay-only, UDP off)",
+            )
+        }
+        "tcp_only" => {
+            args.push(WEBRTC_IP_HANDLING_DISABLE_NON_PROXIED_UDP.into());
+            args.push("--shardx-webrtc-policy=tcp_only".into());
+            if let Some(ip) = proxy_public_ip {
+                args.push(format!("--shardx-webrtc-public-ip={ip}").into());
+            }
+            (
+                args,
+                "[launcher] WebRTC: TCP-only (servers stripped, mDNS host only, UDP off)",
+            )
+        }
+        _ => {
+            if !has_proxy {
+                // No proxy bound — let WebRTC use the host network natively
+                // (real IP shows in ICE candidates, which is what the user wants
+                // when they explicitly didn't bind a proxy).
+                (args, "[launcher] WebRTC auto -> native (no proxy bound)")
+            } else if !proxy_udp_ok {
+                args.push(WEBRTC_IP_HANDLING_DISABLE_NON_PROXIED_UDP.into());
+                args.push("--shardx-webrtc-policy=tcp_only".into());
+                if let Some(ip) = proxy_public_ip {
+                    args.push(format!("--shardx-webrtc-public-ip={ip}").into());
+                }
+                (
+                    args,
+                    "[launcher] WebRTC auto -> TCP-only (no proxied UDP available)",
+                )
+            } else {
+                (args, "[launcher] WebRTC auto -> through proxy UDP relay")
+            }
+        }
+    }
+}
+
+fn auto_geolocation_accuracy(profile_id: &str, geo: &proxy::GeoInfo) -> f64 {
+    if let Some(meters) = geo
+        .accuracy_meters
+        .filter(|value| value.is_finite() && *value > 0.0)
+    {
+        return meters
+            .clamp(
+                PROVIDER_GEO_ACCURACY_MIN_METERS,
+                PROVIDER_GEO_ACCURACY_MAX_METERS,
+            )
+            .round();
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(profile_id.as_bytes());
+    hasher.update(b"|");
+    if let (Some(lat), Some(lng)) = (geo.latitude, geo.longitude) {
+        hasher.update(format!("{lat:.4},{lng:.4}").as_bytes());
+    }
+    let digest = hasher.finalize();
+    let sample = u64::from_le_bytes(digest[..8].try_into().expect("sha256 has 32 bytes"));
+    let span = FALLBACK_GEO_ACCURACY_MAX_METERS - FALLBACK_GEO_ACCURACY_MIN_METERS + 1;
+    (FALLBACK_GEO_ACCURACY_MIN_METERS + (sample % span)) as f64
+}
+
+fn normalize_locale_tag(tag: &str) -> String {
+    tag.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn windows_local_voices_for_locale(locale: &str) -> (&'static str, &'static [&'static str]) {
+    let normalized = normalize_locale_tag(locale);
+    match normalized.as_str() {
+        "en-us" => (
+            "en-US",
+            &[
+                "Microsoft David - English (United States)",
+                "Microsoft Mark - English (United States)",
+                "Microsoft Zira - English (United States)",
+            ],
+        ),
+        "en-gb" => (
+            "en-GB",
+            &[
+                "Microsoft George - English (United Kingdom)",
+                "Microsoft Hazel - English (United Kingdom)",
+                "Microsoft Susan - English (United Kingdom)",
+            ],
+        ),
+        "en-au" => (
+            "en-AU",
+            &[
+                "Microsoft Catherine - English (Australia)",
+                "Microsoft James - English (Australia)",
+            ],
+        ),
+        "en-ca" => (
+            "en-CA",
+            &[
+                "Microsoft Linda - English (Canada)",
+                "Microsoft Richard - English (Canada)",
+            ],
+        ),
+        "en-ie" => ("en-IE", &["Microsoft Sean - English (Ireland)"]),
+        "en-in" => (
+            "en-IN",
+            &[
+                "Microsoft Heera - English (India)",
+                "Microsoft Ravi - English (India)",
+            ],
+        ),
+        "ja-jp" | "ja" => (
+            "ja-JP",
+            &[
+                "Microsoft Ayumi - Japanese (Japan)",
+                "Microsoft Haruka - Japanese (Japan)",
+                "Microsoft Ichiro - Japanese (Japan)",
+            ],
+        ),
+        "zh-cn" | "zh-hans" | "zh-hans-cn" => (
+            "zh-CN",
+            &[
+                "Microsoft Huihui - Chinese (Simplified, PRC)",
+                "Microsoft Kangkang - Chinese (Simplified, PRC)",
+                "Microsoft Yaoyao - Chinese (Simplified, PRC)",
+            ],
+        ),
+        "zh-tw" | "zh-hant" | "zh-hant-tw" => (
+            "zh-TW",
+            &[
+                "Microsoft Hanhan - Chinese (Traditional, Taiwan)",
+                "Microsoft Yating - Chinese (Traditional, Taiwan)",
+                "Microsoft Zhiwei - Chinese (Traditional, Taiwan)",
+            ],
+        ),
+        "zh-hk" => (
+            "zh-HK",
+            &[
+                "Microsoft Danny - Chinese (Traditional, Hong Kong S.A.R.)",
+                "Microsoft Tracy - Chinese (Traditional, Hong Kong S.A.R.)",
+            ],
+        ),
+        "de-at" => ("de-AT", &["Microsoft Michael - German (Austria)"]),
+        "de-ch" => ("de-CH", &["Microsoft Karsten - German (Switzerland)"]),
+        "de-de" | "de" => (
+            "de-DE",
+            &[
+                "Microsoft Hedda - German (Germany)",
+                "Microsoft Katja - German (Germany)",
+                "Microsoft Stefan - German (Germany)",
+            ],
+        ),
+        "fr-ca" => (
+            "fr-CA",
+            &[
+                "Microsoft Caroline - French (Canada)",
+                "Microsoft Claude - French (Canada)",
+                "Microsoft Nathalie - French (Canada)",
+            ],
+        ),
+        "fr-ch" => ("fr-CH", &["Microsoft Guillaume - French (Switzerland)"]),
+        "fr-fr" | "fr-be" | "fr" => (
+            "fr-FR",
+            &[
+                "Microsoft Hortense - French (France)",
+                "Microsoft Julie - French (France)",
+                "Microsoft Paul - French (France)",
+            ],
+        ),
+        "es-es" | "es" => (
+            "es-ES",
+            &[
+                "Microsoft Helena - Spanish (Spain)",
+                "Microsoft Laura - Spanish (Spain)",
+                "Microsoft Pablo - Spanish (Spain)",
+            ],
+        ),
+        "es-mx" | "es-ar" | "es-co" | "es-cl" => (
+            "es-MX",
+            &[
+                "Microsoft Raul - Spanish (Mexico)",
+                "Microsoft Sabina - Spanish (Mexico)",
+            ],
+        ),
+        "ko-kr" | "ko" => ("ko-KR", &["Microsoft Heami - Korean (Korea)"]),
+        "it-it" | "it" => (
+            "it-IT",
+            &[
+                "Microsoft Cosimo - Italian (Italy)",
+                "Microsoft Elsa - Italian (Italy)",
+            ],
+        ),
+        "pt-br" => (
+            "pt-BR",
+            &[
+                "Microsoft Daniel - Portuguese (Brazil)",
+                "Microsoft Maria - Portuguese (Brazil)",
+            ],
+        ),
+        "pt-pt" | "pt" => ("pt-PT", &["Microsoft Helia - Portuguese (Portugal)"]),
+        "ro-ro" | "ro" => ("ro-RO", &["Microsoft Andrei - Romanian (Romania)"]),
+        "tr-tr" | "tr" => ("tr-TR", &["Microsoft Tolga - Turkish (Turkey)"]),
+        "pl-pl" | "pl" => (
+            "pl-PL",
+            &[
+                "Microsoft Adam - Polish (Poland)",
+                "Microsoft Paulina - Polish (Poland)",
+            ],
+        ),
+        "nl-nl" | "nl-be" | "nl" => ("nl-NL", &["Microsoft Frank - Dutch (Netherlands)"]),
+        "ru-ru" | "ru" => (
+            "ru-RU",
+            &[
+                "Microsoft Irina - Russian (Russia)",
+                "Microsoft Pavel - Russian (Russia)",
+            ],
+        ),
+        "el-gr" | "el" => ("el-GR", &["Microsoft Stefanos - Greek (Greece)"]),
+        "cs-cz" | "cs" => ("cs-CZ", &["Microsoft Jakub - Czech (Czech Republic)"]),
+        "sv-se" | "sv" => ("sv-SE", &["Microsoft Bengt - Swedish (Sweden)"]),
+        "fi-fi" | "fi" => ("fi-FI", &["Microsoft Heidi - Finnish (Finland)"]),
+        "nb-no" | "no-no" | "nb" | "no" => ("nb-NO", &["Microsoft Jon - Norwegian (Norway)"]),
+        "da-dk" | "da" => ("da-DK", &["Microsoft Helle - Danish (Denmark)"]),
+        "hu-hu" | "hu" => ("hu-HU", &["Microsoft Szabolcs - Hungarian (Hungary)"]),
+        "bg-bg" | "bg" => ("bg-BG", &["Microsoft Ivan - Bulgarian (Bulgaria)"]),
+        "hr-hr" | "hr" => ("hr-HR", &["Microsoft Matej - Croatian (Croatia)"]),
+        "sk-sk" | "sk" => ("sk-SK", &["Microsoft Filip - Slovak (Slovakia)"]),
+        "sl-si" | "sl" => ("sl-SI", &["Microsoft Lado - Slovenian (Slovenia)"]),
+        "ar-sa" | "ar" => ("ar-SA", &["Microsoft Naayf - Arabic (Saudi Arabia)"]),
+        "he-il" | "he" => ("he-IL", &["Microsoft Asaf - Hebrew (Israel)"]),
+        "id-id" | "id" => ("id-ID", &["Microsoft Andika - Indonesian (Indonesia)"]),
+        "ms-my" | "ms" => ("ms-MY", &["Microsoft Rizwan - Malay (Malaysia)"]),
+        "vi-vn" | "vi" => ("vi-VN", &["Microsoft An - Vietnamese (Vietnam)"]),
+        "th-th" | "th" => ("th-TH", &["Microsoft Pattara - Thai (Thailand)"]),
+        "hi-in" | "hi" => (
+            "hi-IN",
+            &[
+                "Microsoft Hemant - Hindi (India)",
+                "Microsoft Kalpana - Hindi (India)",
+            ],
+        ),
+        other => match other.split('-').next().unwrap_or("") {
+            "ja" => windows_local_voices_for_locale("ja-JP"),
+            "zh" => windows_local_voices_for_locale("zh-CN"),
+            "de" => windows_local_voices_for_locale("de-DE"),
+            "fr" => windows_local_voices_for_locale("fr-FR"),
+            "es" => windows_local_voices_for_locale("es-ES"),
+            "ko" => windows_local_voices_for_locale("ko-KR"),
+            "it" => windows_local_voices_for_locale("it-IT"),
+            "pt" => windows_local_voices_for_locale("pt-BR"),
+            "ro" => windows_local_voices_for_locale("ro-RO"),
+            "tr" => windows_local_voices_for_locale("tr-TR"),
+            "pl" => windows_local_voices_for_locale("pl-PL"),
+            "nl" => windows_local_voices_for_locale("nl-NL"),
+            "ru" => windows_local_voices_for_locale("ru-RU"),
+            "el" => windows_local_voices_for_locale("el-GR"),
+            "cs" => windows_local_voices_for_locale("cs-CZ"),
+            "sv" => windows_local_voices_for_locale("sv-SE"),
+            "fi" => windows_local_voices_for_locale("fi-FI"),
+            "nb" | "no" => windows_local_voices_for_locale("nb-NO"),
+            "da" => windows_local_voices_for_locale("da-DK"),
+            "hu" => windows_local_voices_for_locale("hu-HU"),
+            "bg" => windows_local_voices_for_locale("bg-BG"),
+            "hr" => windows_local_voices_for_locale("hr-HR"),
+            "sk" => windows_local_voices_for_locale("sk-SK"),
+            "sl" => windows_local_voices_for_locale("sl-SI"),
+            "ar" => windows_local_voices_for_locale("ar-SA"),
+            "he" => windows_local_voices_for_locale("he-IL"),
+            "id" => windows_local_voices_for_locale("id-ID"),
+            "ms" => windows_local_voices_for_locale("ms-MY"),
+            "vi" => windows_local_voices_for_locale("vi-VN"),
+            "th" => windows_local_voices_for_locale("th-TH"),
+            "hi" => windows_local_voices_for_locale("hi-IN"),
+            _ => windows_local_voices_for_locale("en-US"),
+        },
+    }
+}
+
+fn select_default_voice(voices: &mut [serde_json::Value], normalized_locale: &str) {
+    let base = normalized_locale
+        .split('-')
+        .next()
+        .unwrap_or(normalized_locale);
+    let matches_tier = |voice: &serde_json::Value, require_local: bool, exact: bool| {
+        let is_local = voice
+            .get("local_service")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if require_local && !is_local {
+            return false;
+        }
+        let Some(lang) = voice.get("lang").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let norm = normalize_locale_tag(lang);
+        if exact {
+            norm == normalized_locale
+        } else {
+            norm.split('-').next() == Some(base)
+        }
+    };
+    let best_tier = [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .find(|&(require_local, exact)| {
+            voices
+                .iter()
+                .any(|voice| matches_tier(voice, require_local, exact))
+        });
+    let Some((require_local, exact)) = best_tier else {
+        return;
+    };
+    let current_default = voices.iter().position(|voice| {
+        voice.get("is_default").and_then(serde_json::Value::as_bool) == Some(true)
+            && matches_tier(voice, require_local, exact)
+    });
+    let default_idx = current_default.or_else(|| {
+        voices
+            .iter()
+            .position(|voice| matches_tier(voice, require_local, exact))
+    });
+    if let Some(default_idx) = default_idx {
+        for (index, voice) in voices.iter_mut().enumerate() {
+            if let Some(obj) = voice.as_object_mut() {
+                obj.insert(
+                    "is_default".into(),
+                    serde_json::Value::Bool(index == default_idx),
+                );
+            }
+        }
+    }
+}
+
+fn align_speech_voices(cfg: &mut BrowserConfig) {
+    let Some(platform) = cfg
+        .get("navigator")
+        .and_then(|nav| nav.get("platform"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let Some(locale) = cfg
+        .get("navigator")
+        .and_then(|nav| nav.get("language"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|lang| !lang.trim().is_empty() && *lang != "auto")
+        .map(normalize_locale_tag)
+    else {
+        return;
+    };
+    let Some(voices) = cfg
+        .get_mut("speech")
+        .and_then(|speech| speech.get_mut("voices"))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    if voices.is_empty() {
+        return;
+    }
+
+    match platform.as_str() {
+        "Windows" => {
+            let locale_base = locale.split('-').next().unwrap_or(&locale);
+            let existing_local_exact = voices.iter().any(|voice| {
+                voice
+                    .get("local_service")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    && voice
+                        .get("lang")
+                        .and_then(serde_json::Value::as_str)
+                        .map(normalize_locale_tag)
+                        .is_some_and(|norm| norm == locale)
+            });
+            if existing_local_exact {
+                select_default_voice(voices, &locale);
+                return;
+            }
+            let (target_lang, names) = windows_local_voices_for_locale(&locale);
+            let target_norm = normalize_locale_tag(target_lang);
+            let target_base = target_norm.split('-').next().unwrap_or(&target_norm);
+            let existing_local_matches_requested_base = voices.iter().any(|voice| {
+                voice
+                    .get("local_service")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    && voice
+                        .get("lang")
+                        .and_then(serde_json::Value::as_str)
+                        .map(normalize_locale_tag)
+                        .is_some_and(|norm| norm.split('-').next() == Some(locale_base))
+            });
+            if target_base != locale_base && existing_local_matches_requested_base {
+                select_default_voice(voices, &locale);
+                return;
+            }
+            let existing_local_matches_target = voices.iter().any(|voice| {
+                voice
+                    .get("local_service")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    && voice
+                        .get("lang")
+                        .and_then(serde_json::Value::as_str)
+                        .map(normalize_locale_tag)
+                        .is_some_and(|norm| norm == target_norm)
+            });
+            if existing_local_matches_target {
+                select_default_voice(voices, &target_norm);
+                return;
+            }
+            let mut remote_voices: Vec<serde_json::Value> = voices
+                .drain(..)
+                .filter(|voice| {
+                    voice
+                        .get("local_service")
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+                })
+                .collect();
+            for voice in &mut remote_voices {
+                if let Some(obj) = voice.as_object_mut() {
+                    obj.insert("is_default".into(), serde_json::Value::Bool(false));
+                }
+            }
+            let mut aligned = Vec::with_capacity(names.len() + remote_voices.len());
+            for (index, name) in names.iter().enumerate() {
+                aligned.push(serde_json::json!({
+                    "is_default": index == 0,
+                    "lang": target_lang,
+                    "local_service": true,
+                    "name": name,
+                }));
+            }
+            aligned.extend(remote_voices);
+            *voices = aligned;
+        }
+        "macOS" | "Linux" | "Android" => {
+            select_default_voice(voices, &locale);
+        }
+        _ => {}
+    }
+}
+
 fn auto_fields(config: &BrowserConfig) -> (bool, bool, bool) {
     (
         config.get("timezone").and_then(|value| value.as_str()) == Some("auto"),
@@ -482,6 +921,7 @@ fn geo_fields_missing(config: &BrowserConfig, geo: Option<&proxy::GeoInfo>) -> V
 }
 
 async fn resolve_auto_fields(
+    profile_id: &str,
     cfg: &mut BrowserConfig,
     proxy_opt: Option<&proxy::ProxyEntry>,
     preflight_geo: Option<&proxy::GeoInfo>,
@@ -548,8 +988,9 @@ async fn resolve_auto_fields(
     }
 
     if want_geo_auto {
+        let accuracy = auto_geolocation_accuracy(profile_id, geo);
         cfg.insert("geolocation".into(), serde_json::json!({
-            "mode": "manual", "latitude": geo.latitude, "longitude": geo.longitude, "accuracy": 50.0,
+            "mode": "manual", "latitude": geo.latitude, "longitude": geo.longitude, "accuracy": accuracy,
         }));
     }
 
@@ -766,5 +1207,250 @@ mod tests {
             manifest
         );
         assert_eq!(std::fs::read(version.join(dll)).unwrap(), b"test CDM");
+    }
+
+    #[test]
+    fn webrtc_launch_args_use_desktop_flag_for_restricted_modes() {
+        let (block_args, _) = webrtc_launch_args("block", true, false, Some("198.51.100.1"));
+        assert_eq!(
+            block_args,
+            vec![
+                OsString::from("--webrtc-ip-handling-policy=disable_non_proxied_udp"),
+                OsString::from("--shardx-webrtc-policy=block"),
+            ]
+        );
+        let (tcp_args, _) = webrtc_launch_args("tcp_only", true, true, Some("198.51.100.1"));
+        assert_eq!(
+            tcp_args,
+            vec![
+                OsString::from("--webrtc-ip-handling-policy=disable_non_proxied_udp"),
+                OsString::from("--shardx-webrtc-policy=tcp_only"),
+                OsString::from("--shardx-webrtc-public-ip=198.51.100.1"),
+            ]
+        );
+        let (auto_fallback, _) = webrtc_launch_args("auto", true, false, Some("198.51.100.1"));
+        assert_eq!(auto_fallback, tcp_args);
+        let (auto_udp, _) = webrtc_launch_args("auto", true, true, Some("198.51.100.1"));
+        assert!(auto_udp.is_empty());
+        let (auto_direct, _) = webrtc_launch_args("auto", false, false, None);
+        assert!(auto_direct.is_empty());
+    }
+
+    #[test]
+    fn auto_geolocation_accuracy_prefers_clamped_provider_and_falls_back_deterministically() {
+        let base_geo = proxy::GeoInfo {
+            ip: "198.51.100.7".into(),
+            country: "United States".into(),
+            country_code: "US".into(),
+            region: "California".into(),
+            city: "Los Angeles".into(),
+            isp: "Test ISP".into(),
+            timezone: "America/Los_Angeles".into(),
+            latitude: Some(34.0522293),
+            longitude: Some(-118.2436823),
+            accuracy_meters: None,
+            provider: "ipwho.is".into(),
+        };
+        let fallback_a = auto_geolocation_accuracy("profile-a", &base_geo);
+        assert_eq!(
+            fallback_a,
+            auto_geolocation_accuracy("profile-a", &base_geo)
+        );
+        assert!((1_500.0..=5_000.0).contains(&fallback_a));
+        let fallback_b = auto_geolocation_accuracy("profile-b", &base_geo);
+        assert!((1_500.0..=5_000.0).contains(&fallback_b));
+        assert_ne!(fallback_a, fallback_b);
+
+        let mut with_provider = base_geo.clone();
+        with_provider.accuracy_meters = Some(20_000.0);
+        assert_eq!(
+            auto_geolocation_accuracy("profile-a", &with_provider),
+            20_000.0
+        );
+        with_provider.accuracy_meters = Some(500.0);
+        assert_eq!(
+            auto_geolocation_accuracy("profile-a", &with_provider),
+            1_000.0
+        );
+        with_provider.accuracy_meters = Some(100_000.0);
+        assert_eq!(
+            auto_geolocation_accuracy("profile-a", &with_provider),
+            20_000.0
+        );
+    }
+
+    #[test]
+    fn align_speech_voices_replaces_mismatched_windows_local_voices() {
+        let mut cfg = serde_json::json!({
+            "navigator": { "platform": "Windows", "language": "en-US" },
+            "speech": {
+                "voices": [
+                    { "is_default": true, "lang": "ru-RU", "local_service": true, "name": "Microsoft Irina - Russian (Russia)" },
+                    { "is_default": false, "lang": "ru-RU", "local_service": true, "name": "Microsoft Pavel - Russian (Russia)" },
+                    { "is_default": false, "lang": "en-US", "local_service": false, "name": "Google US English" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        align_speech_voices(&mut cfg);
+        let voices = cfg["speech"]["voices"].as_array().unwrap();
+        assert_eq!(voices.len(), 4);
+        assert_eq!(voices[0]["lang"], "en-US");
+        assert_eq!(voices[0]["is_default"], true);
+        assert_eq!(voices[0]["local_service"], true);
+        assert_eq!(
+            voices[0]["name"],
+            "Microsoft David - English (United States)"
+        );
+        assert_eq!(voices[3]["name"], "Google US English");
+        assert_eq!(voices[3]["local_service"], false);
+        assert_eq!(voices[3]["is_default"], false);
+
+        // Russian profile keeps Russian local voices unchanged.
+        let mut ru_cfg = serde_json::json!({
+            "navigator": { "platform": "Windows", "language": "ru-RU" },
+            "speech": {
+                "voices": [
+                    { "is_default": true, "lang": "ru-RU", "local_service": true, "name": "Microsoft Irina - Russian (Russia)" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        align_speech_voices(&mut ru_cfg);
+        assert_eq!(
+            ru_cfg["speech"]["voices"][0]["name"],
+            "Microsoft Irina - Russian (Russia)"
+        );
+
+        // Windows regional variants (en-IE, de-AT, de-CH) use official Windows local voices,
+        // while languages without an offline Windows SAPI pack (uk-UA) fall back to en-US
+        // unless the profile already carries a matching local voice.
+        let mut ie_cfg = serde_json::json!({
+            "navigator": { "platform": "Windows", "language": "en-IE" },
+            "speech": {
+                "voices": [
+                    { "is_default": true, "lang": "ru-RU", "local_service": true, "name": "Microsoft Irina - Russian (Russia)" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        align_speech_voices(&mut ie_cfg);
+        assert_eq!(ie_cfg["speech"]["voices"][0]["lang"], "en-IE");
+        assert_eq!(
+            ie_cfg["speech"]["voices"][0]["name"],
+            "Microsoft Sean - English (Ireland)"
+        );
+
+        let mut at_cfg = serde_json::json!({
+            "navigator": { "platform": "Windows", "language": "de-AT" },
+            "speech": {
+                "voices": [
+                    { "is_default": true, "lang": "ru-RU", "local_service": true, "name": "Microsoft Irina - Russian (Russia)" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        align_speech_voices(&mut at_cfg);
+        assert_eq!(at_cfg["speech"]["voices"][0]["lang"], "de-AT");
+        assert_eq!(
+            at_cfg["speech"]["voices"][0]["name"],
+            "Microsoft Michael - German (Austria)"
+        );
+
+        // Preserve existing matching default voice (Pavel) and mixed-locale local voices (no-NO -> nb-NO).
+        let mut pavel_cfg = serde_json::json!({
+            "navigator": { "platform": "Windows", "language": "ru-RU" },
+            "speech": {
+                "voices": [
+                    { "is_default": false, "lang": "ru-RU", "local_service": true, "name": "Microsoft Irina - Russian (Russia)" },
+                    { "is_default": true, "lang": "ru-RU", "local_service": true, "name": "Microsoft Pavel - Russian (Russia)" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        align_speech_voices(&mut pavel_cfg);
+        assert_eq!(pavel_cfg["speech"]["voices"][0]["is_default"], false);
+        assert_eq!(pavel_cfg["speech"]["voices"][1]["is_default"], true);
+
+        let mut mixed_no_cfg = serde_json::json!({
+            "navigator": { "platform": "Windows", "language": "no-NO" },
+            "speech": {
+                "voices": [
+                    { "is_default": true, "lang": "en-US", "local_service": true, "name": "Microsoft David - English (United States)" },
+                    { "is_default": false, "lang": "nb-NO", "local_service": true, "name": "Custom Norwegian" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        align_speech_voices(&mut mixed_no_cfg);
+        assert_eq!(
+            mixed_no_cfg["speech"]["voices"][1]["name"],
+            "Custom Norwegian"
+        );
+        assert_eq!(mixed_no_cfg["speech"]["voices"][1]["is_default"], true);
+
+        let mut custom_win = serde_json::json!({
+            "navigator": { "platform": "Windows", "language": "be-BY" },
+            "speech": {
+                "voices": [
+                    { "is_default": false, "lang": "be-BY", "local_service": true, "name": "Custom Belarusian" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        align_speech_voices(&mut custom_win);
+        assert_eq!(
+            custom_win["speech"]["voices"][0]["name"],
+            "Custom Belarusian"
+        );
+        assert_eq!(custom_win["speech"]["voices"][0]["is_default"], true);
+
+        // macOS normalizes underscores (en_GB -> en-GB) and Linux aligns remote default voice.
+        let mut mac_cfg = serde_json::json!({
+            "navigator": { "platform": "macOS", "language": "en_GB" },
+            "speech": {
+                "voices": [
+                    { "is_default": true, "lang": "en-US", "local_service": true, "name": "Samantha" },
+                    { "is_default": false, "lang": "en-GB", "local_service": true, "name": "Daniel" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        align_speech_voices(&mut mac_cfg);
+        assert_eq!(mac_cfg["speech"]["voices"][0]["is_default"], false);
+        assert_eq!(mac_cfg["speech"]["voices"][1]["is_default"], true);
+
+        let mut linux_cfg = serde_json::json!({
+            "navigator": { "platform": "Linux", "language": "ja-JP" },
+            "speech": {
+                "voices": [
+                    { "is_default": true, "lang": "de-DE", "local_service": false, "name": "Google Deutsch" },
+                    { "is_default": false, "lang": "ja-JP", "local_service": false, "name": "Google 日本語" }
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        align_speech_voices(&mut linux_cfg);
+        assert_eq!(linux_cfg["speech"]["voices"][0]["is_default"], false);
+        assert_eq!(linux_cfg["speech"]["voices"][1]["is_default"], true);
     }
 }
