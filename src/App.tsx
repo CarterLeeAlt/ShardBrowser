@@ -1964,7 +1964,7 @@ function BrowsersView({ handlePortableLaunchError }: { handlePortableLaunchError
                   title={isActive ? tr("Stop the browser or wait for it to finish starting before editing notes") : p.notes || tr("Click to edit notes")}
                   onClick={isActive ? undefined : () => setQuickEdit({ kind: "notes", profile: p })}
                 >
-                  {p.notes ? <span className="notes-text">{p.notes}</span> : <span className="muted">—</span>}
+                  {p.notes ? <span className="notes-text profile-notes-text">{p.notes}</span> : <span className="muted">—</span>}
                 </div>
                 <div className="cell-lastrun">
                   {p.launch_blocker && !isRunning ? (
@@ -2184,7 +2184,7 @@ function QuickEditDialog({
           ) : (
             <label>
               <span className="lbl">{tr("Notes")}</span>
-              <textarea rows={6} value={notes} onChange={(e) => setNotes(e.target.value)} autoFocus />
+              <textarea className="profile-notes-text" rows={6} value={notes} onChange={(e) => setNotes(e.target.value)} autoFocus />
             </label>
           )}
         </div>
@@ -2570,7 +2570,7 @@ function InlineEditor({
 
           <label>
             <span className="lbl">{tr("Notes")}</span>
-            <textarea rows={2} value={f.notes} onChange={(e) => u("notes", e.target.value)} placeholder={tr("Free-form notes…")} />
+            <textarea className="profile-notes-text" rows={2} value={f.notes} onChange={(e) => u("notes", e.target.value)} placeholder={tr("Free-form notes…")} />
           </label>
         </div>
       </div>
