@@ -1,0 +1,2 @@
+# The generated Rust font tables record the SHA-256 of each BDF source.
+src-tauri/fonts/pixel-mono/*.bdf text eol=lf
