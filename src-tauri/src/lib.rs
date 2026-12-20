@@ -164,6 +164,14 @@ fn profile_rename(id: String, name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn profile_set_notes(id: String, notes: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || profile::set_notes(&id, notes))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
 fn profile_set_taskbar_label(id: String, label: String) -> Result<(), String> {
     let _resource_guard = process::lock_profile_resources().map_err(|e| e.to_string())?;
     profile::ensure_stopped(&id).map_err(|e| e.to_string())?;
@@ -588,11 +596,22 @@ pub fn save_profile_core(
     if use_default_extensions {
         stored.meta.extensions = extensions::default_selection()?;
     }
-    extensions::load_paths(&stored.meta.extensions).map_err(|e| {
-        e.context(errors::Failure::InvalidInput(
-            "Invalid extension selection".into(),
-        ))
-    })?;
+    let current = if is_new {
+        None
+    } else {
+        profile::ensure_stopped(&stored.meta.id)?;
+        Some(profile::load_raw(&stored.meta.id)?)
+    };
+    if current
+        .as_ref()
+        .is_none_or(|current| current.meta.extensions != stored.meta.extensions)
+    {
+        extensions::load_paths(&stored.meta.extensions).map_err(|e| {
+            e.context(errors::Failure::InvalidInput(
+                "Invalid extension selection".into(),
+            ))
+        })?;
+    }
     let profile_name = stored
         .config
         .get("name")
@@ -601,18 +620,14 @@ pub fn save_profile_core(
         .to_string();
     // New profiles always validate. Existing legacy names are tolerated until
     // the name itself changes, so editing notes/proxy settings is not blocked.
-    let name_changed = is_new
-        || profile::load_raw(&stored.meta.id)
-            .ok()
-            .map(|existing| {
-                existing
-                    .config
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    != profile_name.as_str()
-            })
-            .unwrap_or(true);
+    let name_changed = current.as_ref().is_none_or(|current| {
+        current
+            .config
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            != profile_name.as_str()
+    });
     if name_changed {
         let name = display_name::normalize(&profile_name)
             .map_err(|e| errors::Failure::InvalidInput(e.to_string()))?;
@@ -620,9 +635,7 @@ pub fn save_profile_core(
             .config
             .insert("name".into(), Value::String(name.to_string()));
     }
-    if !is_new {
-        profile::ensure_stopped(&stored.meta.id)?;
-        let current = profile::load_raw(&stored.meta.id)?;
+    if let Some(current) = &current {
         if template_validation::identity_fields(&current.config)
             != template_validation::identity_fields(&stored.config)
         {
@@ -633,7 +646,7 @@ pub fn save_profile_core(
                 fingerprints::check_profile_binding(id, &stored.config)?;
             }
         }
-        let current_revision = profile::revision(&current)?;
+        let current_revision = profile::revision(current)?;
         if expected_revision.as_ref().and_then(Value::as_str) != Some(&current_revision) {
             return Err(errors::conflict(
                 "Profile changed while saving. Reload the editor and try again.",
@@ -1667,6 +1680,7 @@ pub fn run() {
             profile_move_order,
             profile_get,
             profile_rename,
+            profile_set_notes,
             profile_set_taskbar_label,
             profile_save,
             profile_delete,

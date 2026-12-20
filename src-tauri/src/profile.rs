@@ -1285,10 +1285,23 @@ pub fn save_raw(stored: &mut StoredProfile) -> Result<()> {
     if is_new {
         fill_noise_seeds(&mut stored.config, &stored.meta.id);
     }
+    write_profile(stored)
+}
+
+fn write_profile(stored: &StoredProfile) -> Result<()> {
     let path = path_for(&stored.meta.id)?;
-    let body = serde_json::to_string_pretty(stored)?;
-    store::atomic_write_sensitive(&path, body.as_bytes())?;
-    Ok(())
+    store::atomic_write_sensitive(&path, &serde_json::to_vec_pretty(stored)?)
+}
+
+pub(crate) fn set_notes(id: &str, notes: String) -> Result<()> {
+    let _resource_guard = crate::process::lock_profile_resources()?;
+    ensure_stopped(id)?;
+    let mut stored = load_raw(id)?;
+    if stored.config.get("notes").and_then(|value| value.as_str()) == Some(notes.as_str()) {
+        return Ok(());
+    }
+    stored.config.insert("notes".into(), notes.into());
+    write_profile(&stored)
 }
 
 pub fn delete(id: &str) -> Result<()> {
@@ -1720,6 +1733,56 @@ mod tests {
         assert_eq!(
             super::load_raw(&stored.meta.id).unwrap().config["notes"],
             "changed"
+        );
+    }
+
+    #[test]
+    fn notes_save_preserves_profile_with_unavailable_extension() {
+        let _test = crate::store::TestStore::new();
+        let id = "notes-test";
+        let mut stored: StoredProfile = serde_json::from_value(json!({
+            "_meta": {"id": id, "extensions": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "folder": "Work"},
+            "name": "Notes test",
+            "notes": "Original",
+            "navigator": {"language": "en-US"}
+        }))
+        .unwrap();
+        super::save_raw(&mut stored).unwrap();
+        let mut expected = serde_json::to_value(&stored).unwrap();
+        let reservation = crate::process::Tracker::shared()
+            .reserve_launch(id)
+            .unwrap();
+        assert!(super::set_notes(id, "Blocked".into()).is_err());
+        drop(reservation);
+        assert_eq!(
+            serde_json::to_value(super::load_raw(id).unwrap()).unwrap(),
+            expected
+        );
+
+        let notes = "alpha---------A9\nSecond line – —";
+        super::set_notes(id, notes.into()).unwrap();
+        expected["notes"] = notes.into();
+        assert_eq!(
+            serde_json::to_value(super::load_raw(id).unwrap()).unwrap(),
+            expected
+        );
+
+        let mut payload = expected;
+        payload["_revision"] = super::revision(&stored).unwrap().into();
+        payload["notes"] = "".into();
+        assert_eq!(
+            crate::save_profile_core(None, payload.clone(), false)
+                .unwrap()
+                .notes,
+            ""
+        );
+
+        payload["_revision"] = super::revision(&stored).unwrap().into();
+        payload["_meta"]["extensions"] = json!(["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]);
+        assert!(crate::save_profile_core(None, payload, false).is_err());
+        assert_eq!(
+            super::load_raw(id).unwrap().meta.extensions,
+            stored.meta.extensions
         );
     }
 

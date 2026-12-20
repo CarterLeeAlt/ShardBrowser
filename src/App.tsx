@@ -2143,6 +2143,7 @@ function QuickEditDialog({
 }) {
   const [proxyId, setProxyId] = useState<string | null>(profile.proxy_id);
   const [notes, setNotes] = useState(profile.notes);
+  const [savingNotes, setSavingNotes] = useState(false);
   const proxyOptions = proxies.map(proxyBindingOption);
   const currentProxy = proxyOptions.find((option) => option.value === proxyId);
 
@@ -2155,14 +2156,17 @@ function QuickEditDialog({
   };
 
   const saveNotes = async () => {
+    if (savingNotes) return;
+    setSavingNotes(true);
     try {
-      // Round-trip the whole profile JSON so the user's other fields stay intact.
-      const stored = await invoke<any>("profile_get", { id: profile.id });
-      stored.notes = notes;
-      await invoke<ProfileMeta>("profile_save", { payload: stored });
+      await invoke("profile_set_notes", { id: profile.id, notes });
       toast.ok(tr("Notes saved"));
       onSaved();
-    } catch (e) { toast.err(String(e)); }
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setSavingNotes(false);
+    }
   };
 
   return (
@@ -2170,7 +2174,7 @@ function QuickEditDialog({
       <div className="dialog">
         <header className="dialog-head">
           <h2>{kind === "proxy" ? tr("Bind proxy") : tr("Edit notes")} — {profile.name}</h2>
-          <button className="icon-btn" onClick={onClose} aria-label={tr("Close")} title={tr("Close")}><X /></button>
+          <button className="icon-btn" disabled={savingNotes} onClick={onClose} aria-label={tr("Close")} title={tr("Close")}><X /></button>
         </header>
         <div className="dialog-body">
           {kind === "proxy" ? (
@@ -2184,14 +2188,14 @@ function QuickEditDialog({
           ) : (
             <label>
               <span className="lbl">{tr("Notes")}</span>
-              <textarea className="profile-notes-text" rows={6} value={notes} onChange={(e) => setNotes(e.target.value)} autoFocus />
+              <textarea className="profile-notes-text" rows={6} value={notes} readOnly={savingNotes} onChange={(e) => setNotes(e.target.value)} autoFocus />
             </label>
           )}
         </div>
         <footer className="dialog-foot">
-          <button className="btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
-          <button className="btn-primary" onClick={kind === "proxy" ? saveProxy : saveNotes}>
-            <Save /> {tr("Save")} </button>
+          <button className="btn-ghost" disabled={savingNotes} onClick={onClose}>{tr("Cancel")}</button>
+          <button className="btn-primary" disabled={savingNotes} aria-busy={savingNotes} onClick={kind === "proxy" ? saveProxy : saveNotes}>
+            <Save /> {savingNotes ? tr("Saving…") : tr("Save")} </button>
         </footer>
       </div>
     </DialogBackdrop>
