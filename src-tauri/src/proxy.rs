@@ -823,6 +823,33 @@ pub async fn probe(entry: &ProxyEntry) -> Result<u128> {
         .context(PROXY_TEST_TIMEOUT_ERROR)?
 }
 
+async fn socks5_handshake(stream: &mut tokio::net::TcpStream, entry: &ProxyEntry) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // RFC 1928 §3: offer only the configured method.
+    let method = if entry.username.is_empty() {
+        0x00
+    } else {
+        0x02
+    };
+    stream.write_all(&[0x05, 0x01, method]).await?;
+    let mut response = [0u8; 2];
+    stream.read_exact(&mut response).await?;
+    anyhow::ensure!(response[0] == 0x05, "not SOCKS5");
+    anyhow::ensure!(response[1] != 0xFF, "no acceptable auth method");
+    if method == 0x02 {
+        // RFC 1929 user/pass sub-negotiation.
+        let mut request = vec![0x01, entry.username.len() as u8];
+        request.extend_from_slice(entry.username.as_bytes());
+        request.push(entry.password.len() as u8);
+        request.extend_from_slice(entry.password.as_bytes());
+        stream.write_all(&request).await?;
+        stream.read_exact(&mut response).await?;
+        anyhow::ensure!(response[1] == 0x00, "auth failed");
+    }
+    Ok(())
+}
+
 async fn probe_inner(entry: &ProxyEntry) -> Result<u128> {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -869,37 +896,7 @@ async fn probe_inner(entry: &ProxyEntry) -> Result<u128> {
     let mut stream = TcpStream::connect(&addr).await.context("connect failed")?;
 
     match entry.kind {
-        ProxyKind::Socks5 => {
-            // RFC 1928 §3 greeting
-            let auth_method: u8 = if entry.username.is_empty() {
-                0x00
-            } else {
-                0x02
-            };
-            stream.write_all(&[0x05, 0x01, auth_method]).await?;
-            let mut resp = [0u8; 2];
-            stream.read_exact(&mut resp).await?;
-            if resp[0] != 0x05 {
-                anyhow::bail!("not SOCKS5");
-            }
-            if resp[1] == 0xFF {
-                anyhow::bail!("no acceptable auth method");
-            }
-            if auth_method == 0x02 {
-                // RFC 1929 user/pass sub-negotiation
-                let mut buf = vec![0x01u8];
-                buf.push(entry.username.len() as u8);
-                buf.extend_from_slice(entry.username.as_bytes());
-                buf.push(entry.password.len() as u8);
-                buf.extend_from_slice(entry.password.as_bytes());
-                stream.write_all(&buf).await?;
-                let mut auth_resp = [0u8; 2];
-                stream.read_exact(&mut auth_resp).await?;
-                if auth_resp[1] != 0x00 {
-                    anyhow::bail!("auth failed");
-                }
-            }
-        }
+        ProxyKind::Socks5 => socks5_handshake(&mut stream, entry).await?,
         ProxyKind::Http => probe_connect(&mut stream, entry).await?,
         ProxyKind::Https => {
             use rustls::pki_types::ServerName;
@@ -1609,25 +1606,157 @@ mod bulk_import_tests {
 
     #[test]
     fn geo_provider_order_starts_at_preferred_and_wraps() {
-        assert_eq!(
-            geo_provider_order("country.is"),
-            vec![
-                "country.is",
-                "bigdatacloud.com",
-                "freeipapi.com",
-                "ipapi.is",
-                "ipwho.is",
-                "geojs.io",
-            ]
-        );
+        let mut expected = [
+            "ipwho.is",
+            "geojs.io",
+            "country.is",
+            "bigdatacloud.com",
+            "freeipapi.com",
+        ];
+        for preferred in expected {
+            assert_eq!(normalize_geo_provider(preferred), preferred);
+            assert_eq!(geo_provider_order(preferred), expected);
+            expected.rotate_left(1);
+        }
     }
 
     #[test]
     fn unknown_geo_provider_uses_default_order() {
-        assert_eq!(
-            geo_provider_order("removed.example"),
-            GEO_PROVIDERS.to_vec()
-        );
+        assert_eq!(DEFAULT_GEO_PROVIDER, "ipwho.is");
+        for provider in ["ipapi.is", "", "removed.example"] {
+            assert_eq!(normalize_geo_provider(provider), DEFAULT_GEO_PROVIDER);
+            assert_eq!(geo_provider_order(provider), GEO_PROVIDERS);
+        }
+    }
+
+    #[test]
+    fn parse_geo_provider_responses_cover_all_supported_providers() {
+        use serde_json::json;
+
+        let ip = "203.0.113.7";
+        let client = json!({"ipString": ip});
+        let cases = [
+            (
+                "ipwho.is",
+                "country_code",
+                json!({
+                    "success": true, "ip": ip, "country": "Japan", "country_code": " jp ",
+                    "region": "Kanto", "city": "Tokyo", "connection": {"isp": "Example"},
+                    "timezone": {"id": "Asia/Tokyo"}, "latitude": 35.5, "longitude": 139.75
+                }),
+            ),
+            (
+                "geojs.io",
+                "country_code",
+                json!({
+                    "ip": ip, "country": "Japan", "country_code": "jP", "region": "Kanto",
+                    "city": "Tokyo", "organization": "Example", "timezone": "Asia/Tokyo",
+                    "latitude": "35.5", "longitude": "139.75", "accuracy": "2.5"
+                }),
+            ),
+            (
+                "country.is",
+                "country",
+                json!({
+                    "ip": ip, "country": " jp\t", "subdivision": "Kanto", "city": "Tokyo",
+                    "asn": {"organization": "Example"}, "location": {"time_zone": "Asia/Tokyo",
+                        "latitude": "35.5", "longitude": "139.75", "accuracy_radius": 2.5}
+                }),
+            ),
+            (
+                "bigdatacloud.com",
+                "countryCode",
+                json!({
+                    "countryName": "Japan", "countryCode": "Jp", "principalSubdivision": "Kanto",
+                    "city": "Tokyo", "latitude": 35.5, "longitude": 139.75,
+                    "localityInfo": {"informative": [{"description": "Time Zone", "name": "Asia/Tokyo"}]}
+                }),
+            ),
+            (
+                "freeipapi.com",
+                "countryCode",
+                json!({
+                    "ipAddress": ip, "countryName": "Japan", "countryCode": " jp ",
+                    "regionName": "Kanto", "cityName": "Tokyo", "asnOrganization": "Example",
+                    "timeZones": ["Asia/Tokyo"], "latitude": 35.5, "longitude": 139.75
+                }),
+            ),
+        ];
+        for (provider, code_key, mut body) in cases {
+            let client_info = (provider == "bigdatacloud.com").then_some(&client);
+            let info = parse_geo_provider_response(provider, &body, client_info).unwrap();
+            assert_eq!(info.provider, provider);
+            assert_eq!(info.ip, ip);
+            assert_eq!(info.country_code, "JP");
+            assert_eq!(
+                info.country,
+                if provider == "country.is" {
+                    "JP"
+                } else {
+                    "Japan"
+                }
+            );
+            assert_eq!(info.region, "Kanto");
+            assert_eq!(info.city, "Tokyo");
+            assert_eq!(info.isp, if client_info.is_some() { "" } else { "Example" });
+            assert_eq!(info.timezone, "Asia/Tokyo");
+            assert_eq!(info.latitude.zip(info.longitude), Some((35.5, 139.75)));
+            assert_eq!(
+                info.accuracy_meters,
+                matches!(provider, "geojs.io" | "country.is").then_some(2500.0)
+            );
+            assert!(consider_geo_result(&mut None, info).unwrap());
+
+            let empty = parse_geo_provider_response(provider, &json!({}), None).unwrap();
+            assert!(empty.ip.is_empty() && empty.country_code.is_empty());
+            assert!(empty.city.is_empty() && empty.timezone.is_empty());
+            assert!(empty.latitude.is_none() && empty.longitude.is_none());
+            assert!(consider_geo_result(&mut None, empty).is_err());
+
+            for code in ["", "J", "JPN", "J1", "-+", "é", "日本"] {
+                body[code_key] = json!(code);
+                let partial = parse_geo_provider_response(provider, &body, client_info).unwrap();
+                assert!(partial.country_code.is_empty());
+                assert_eq!(partial.country.is_empty(), provider == "country.is");
+                assert_eq!(partial.ip, ip);
+                assert_eq!(partial.city, "Tokyo");
+                assert_eq!(partial.timezone, "Asia/Tokyo");
+                assert!(!consider_geo_result(&mut None, partial).unwrap());
+            }
+            let location = if provider == "country.is" {
+                &mut body["location"]
+            } else {
+                &mut body
+            };
+            location["latitude"] = json!("-90.01");
+            location["longitude"] = json!(180.01);
+            let invalid = parse_geo_provider_response(provider, &body, client_info).unwrap();
+            assert!(invalid.latitude.is_none() && invalid.longitude.is_none());
+        }
+
+        let error = parse_geo_provider_response(
+            "ipwho.is",
+            &json!({"success": false, "message": "invalid IP"}),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "ipwho.is: invalid IP");
+        for zones in [json!(["Asia/Tokyo", "Asia/Seoul"]), json!([]), json!(null)] {
+            let body = json!({"ipAddress": ip, "timeZones": zones});
+            let info = parse_geo_provider_response("freeipapi.com", &body, None).unwrap();
+            assert_eq!(info.ip, ip);
+            assert!(info.timezone.is_empty());
+        }
+        let body = json!({
+            "locality": "Tokyo", "countryCode": "jp", "latitude": -90, "longitude": "180",
+            "localityInfo": {"informative": [{"description": "timezone", "isoName": "Asia/Tokyo"}]}
+        });
+        let info = parse_geo_provider_response("bigdatacloud.com", &body, None).unwrap();
+        assert!(info.ip.is_empty());
+        assert_eq!(info.city, "Tokyo");
+        assert_eq!(info.timezone, "Asia/Tokyo");
+        assert_eq!(info.latitude.zip(info.longitude), Some((-90.0, 180.0)));
+        assert!(consider_geo_result(&mut None, info).is_err());
     }
 }
 
@@ -1641,7 +1770,7 @@ const STUN_TARGETS: [(&str, u16); 3] = [
 const STUN_BINDING_REQUEST: [u8; 2] = [0x00, 0x01];
 const STUN_BINDING_SUCCESS_RESPONSE: [u8; 2] = [0x01, 0x01];
 const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
-const UDP_PROBE_TARGET_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
+const UDP_PROBE_STAGGER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 fn build_socks5_udp_stun_packet(host: &str, port: u16, txid: &[u8; 12]) -> Result<Vec<u8>> {
     let host_bytes = host.as_bytes();
@@ -1709,7 +1838,7 @@ fn has_valid_stun_mapped_address(attrs: &[u8]) -> bool {
     found_mapped
 }
 
-fn validate_socks5_udp_stun_reply(packet: &[u8], expected_txids: &[[u8; 12]]) -> bool {
+fn validate_socks5_udp_stun_reply(packet: &[u8], expected_txid: &[u8; 12]) -> bool {
     if packet.len() < 4 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
         return false;
     }
@@ -1736,178 +1865,194 @@ fn validate_socks5_udp_stun_reply(packet: &[u8], expected_txids: &[[u8; 12]]) ->
     }
     payload[0..2] == STUN_BINDING_SUCCESS_RESPONSE
         && payload[4..8] == STUN_MAGIC_COOKIE
-        && expected_txids
-            .iter()
-            .any(|expected| payload[8..20] == expected[..])
+        && payload[8..20] == expected_txid[..]
         && has_valid_stun_mapped_address(&payload[20..])
 }
 
 pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
     credentials_available(entry)?;
-    probe_udp_with_targets(
-        entry,
-        &STUN_TARGETS,
-        UDP_PROBE_TARGET_TIMEOUT,
-        PROXY_TEST_TIMEOUT,
-    )
-    .await
+    probe_udp_until(entry, tokio::time::Instant::now() + PROXY_TEST_TIMEOUT).await
 }
 
-async fn probe_udp_with_targets(
-    entry: &ProxyEntry,
-    targets: &[(&str, u16)],
-    per_target_timeout: std::time::Duration,
-    overall_timeout: std::time::Duration,
-) -> Result<u128> {
-    use tokio::time::Instant;
-    let started = Instant::now();
-    let deadline = started + overall_timeout;
-    tokio::time::timeout_at(
-        deadline,
-        probe_udp_until_deadline(entry, targets, per_target_timeout, started, deadline),
-    )
-    .await
-    .context(PROXY_TEST_TIMEOUT_ERROR)?
+async fn probe_udp_until(entry: &ProxyEntry, deadline: tokio::time::Instant) -> Result<u128> {
+    probe_udp_with_targets_until(entry, &STUN_TARGETS, UDP_PROBE_STAGGER_INTERVAL, deadline).await
 }
 
-async fn probe_udp_until_deadline(
+#[derive(Debug)]
+enum UdpProbeError {
+    Proxy(anyhow::Error),
+    Target {
+        error: anyhow::Error,
+        unexpected_payload: bool,
+    },
+}
+
+async fn probe_udp_with_targets_until(
     entry: &ProxyEntry,
-    targets: &[(&str, u16)],
-    per_target_timeout: std::time::Duration,
-    started: tokio::time::Instant,
+    targets: &[(&'static str, u16)],
+    stagger_interval: std::time::Duration,
     overall_deadline: tokio::time::Instant,
 ) -> Result<u128> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpStream, UdpSocket};
-    use tokio::time::Instant;
+    use tokio::time::{sleep_until, Instant};
 
     if !matches!(entry.kind, ProxyKind::Socks5) {
         anyhow::bail!("UDP probe only supported for SOCKS5");
     }
     anyhow::ensure!(!targets.is_empty(), "no STUN targets configured");
-    let mut tcp = TcpStream::connect(format!("{}:{}", entry.host, entry.port))
-        .await
-        .context("connect failed")?;
+    let started = Instant::now();
+    let mut next_start = started;
+    let mut targets = targets.iter();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut last_error = None;
+    let mut unexpected = None;
 
-    let auth_method: u8 = if entry.username.is_empty() {
-        0x00
-    } else {
-        0x02
-    };
-    tcp.write_all(&[0x05, 0x01, auth_method]).await?;
-    let mut greet = [0u8; 2];
-    tcp.read_exact(&mut greet).await?;
-    if greet[1] == 0xFF {
-        anyhow::bail!("no acceptable auth method");
-    }
-    if auth_method == 0x02 {
-        let mut buf = vec![0x01u8];
-        buf.push(entry.username.len() as u8);
-        buf.extend_from_slice(entry.username.as_bytes());
-        buf.push(entry.password.len() as u8);
-        buf.extend_from_slice(entry.password.as_bytes());
-        tcp.write_all(&buf).await?;
-        let mut ar = [0u8; 2];
-        tcp.read_exact(&mut ar).await?;
-        if ar[1] != 0x00 {
-            anyhow::bail!("auth failed");
+    // Some relays pin an association to its first destination. Stagger new
+    // associations without cutting short the receive window of earlier ones.
+    loop {
+        let now = Instant::now();
+        if now >= next_start && now < overall_deadline {
+            if let Some(&target) = targets.next() {
+                let entry = entry.clone();
+                tasks.spawn(async move {
+                    probe_udp_single_target(&entry, target, overall_deadline).await
+                });
+                next_start = now + stagger_interval;
+            }
+        }
+        if tasks.is_empty() {
+            break;
+        }
+        // Each task enforces the same deadline. Let them report any invalid
+        // datagrams at expiry instead of racing them with an outer timeout.
+        let can_start = !targets.as_slice().is_empty() && next_start.max(now) < overall_deadline;
+        let result = tokio::select! {
+            biased;
+            result = tasks.join_next() => result.expect("active UDP probe")?,
+            _ = sleep_until(next_start), if can_start => continue,
+        };
+        match result {
+            Ok(()) => {
+                tasks.abort_all();
+                return Ok(started.elapsed().as_millis());
+            }
+            Err(UdpProbeError::Proxy(error)) if Instant::now() >= overall_deadline => {
+                last_error = Some(error);
+            }
+            Err(UdpProbeError::Proxy(error)) => {
+                tasks.abort_all();
+                return Err(error);
+            }
+            Err(UdpProbeError::Target {
+                error,
+                unexpected_payload,
+            }) => {
+                if unexpected_payload {
+                    unexpected = Some(error);
+                } else {
+                    last_error = Some(error);
+                }
+                next_start = Instant::now();
+            }
         }
     }
+    Err(unexpected
+        .or(last_error)
+        .unwrap_or_else(|| anyhow::anyhow!(PROXY_TEST_TIMEOUT_ERROR)))
+}
+
+async fn open_udp_association(entry: &ProxyEntry) -> Result<(tokio::net::TcpStream, SocketAddr)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut tcp = tokio::net::TcpStream::connect(endpoint_name(&entry.host, entry.port))
+        .await
+        .context("connect failed")?;
+    socks5_handshake(&mut tcp, entry).await?;
     // UDP_ASSOCIATE: cmd=0x03, ATYP=IPv4, addr=0.0.0.0, port=0
     tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     let mut hdr = [0u8; 4];
     tcp.read_exact(&mut hdr).await?;
+    anyhow::ensure!(hdr[0] == 0x05, "not SOCKS5");
     if hdr[1] != 0x00 {
         anyhow::bail!("UDP_ASSOCIATE refused (rep={:#x})", hdr[1]);
     }
-    let bind_addr: SocketAddr = match hdr[3] {
+    let mut ip = match hdr[3] {
         0x01 => {
-            // IPv4
             let mut ip = [0u8; 4];
             tcp.read_exact(&mut ip).await?;
-            let mut p = [0u8; 2];
-            tcp.read_exact(&mut p).await?;
-            let port = u16::from_be_bytes(p);
-            let v4 = std::net::Ipv4Addr::from(ip);
-            // 0.0.0.0 → fall back to TCP peer (where the relay lives).
-            if v4.is_unspecified() {
-                let peer = tcp.peer_addr()?;
-                SocketAddr::new(peer.ip(), port)
-            } else {
-                SocketAddr::new(std::net::IpAddr::V4(v4), port)
-            }
+            std::net::IpAddr::from(ip)
         }
         0x04 => {
             let mut ip = [0u8; 16];
             tcp.read_exact(&mut ip).await?;
-            let mut p = [0u8; 2];
-            tcp.read_exact(&mut p).await?;
-            let port = u16::from_be_bytes(p);
-            let v6 = std::net::Ipv6Addr::from(ip);
-            if v6.is_unspecified() {
-                let peer = tcp.peer_addr()?;
-                SocketAddr::new(peer.ip(), port)
-            } else {
-                SocketAddr::new(std::net::IpAddr::V6(v6), port)
-            }
+            std::net::IpAddr::from(ip)
         }
         _ => anyhow::bail!("unsupported ATYP in UDP reply"),
     };
-
-    let local_bind = if bind_addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let udp = UdpSocket::bind(local_bind).await?;
-    udp.connect(bind_addr).await?;
-
-    let mut buf = [0u8; 1500];
-    let mut pending_txids = Vec::with_capacity(targets.len());
-    let mut last_error = anyhow::anyhow!("no valid STUN binding response received");
-    for (index, &(host, port)) in targets.iter().enumerate() {
-        let mut txid = [0u8; 12];
-        txid.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..12]);
-        pending_txids.push(txid);
-        let pkt = build_socks5_udp_stun_packet(host, port, &txid)?;
-        udp.send(&pkt).await?;
-
-        let is_last = index + 1 == targets.len();
-        let target_deadline = if is_last {
-            overall_deadline
-        } else {
-            (Instant::now() + per_target_timeout).min(overall_deadline)
-        };
-        let mut saw_unexpected = false;
-        loop {
-            match tokio::time::timeout_at(target_deadline, udp.recv(&mut buf)).await {
-                Ok(Ok(n)) => {
-                    if validate_socks5_udp_stun_reply(&buf[..n], &pending_txids) {
-                        // RFC 1928: dropping TCP control tears down the relay; keep it alive until verified.
-                        drop(tcp);
-                        return Ok(started.elapsed().as_millis());
-                    }
-                    saw_unexpected = true;
-                }
-                Ok(Err(error)) => {
-                    last_error = anyhow::Error::from(error)
-                        .context(format!("UDP recv failed for {host}:{port}"));
-                    break;
-                }
-                Err(_) => {
-                    last_error = if saw_unexpected {
-                        anyhow::anyhow!("unexpected UDP payload from {host}:{port}")
-                    } else {
-                        anyhow::anyhow!("STUN probe timed out for {host}:{port}")
-                    };
-                    break;
-                }
-            }
-        }
+    if ip.is_unspecified() {
+        ip = tcp.peer_addr()?.ip();
     }
-    drop(tcp);
-    Err(last_error)
+    let port = tcp.read_u16().await?;
+    Ok((tcp, SocketAddr::new(ip, port)))
+}
+
+async fn probe_udp_single_target(
+    entry: &ProxyEntry,
+    (host, port): (&str, u16),
+    overall_deadline: tokio::time::Instant,
+) -> Result<(), UdpProbeError> {
+    use tokio::time::timeout_at;
+
+    // RFC 1928: keep the TCP control stream alive for the entire exchange.
+    let (_control, relay) = timeout_at(overall_deadline, open_udp_association(entry))
+        .await
+        .context(PROXY_TEST_TIMEOUT_ERROR)
+        .and_then(|result| result)
+        .map_err(UdpProbeError::Proxy)?;
+    let mut unexpected_payload = false;
+    let exchange = async {
+        let local = if relay.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let udp = tokio::net::UdpSocket::bind(local)
+            .await
+            .context("UDP bind failed")?;
+        udp.connect(relay)
+            .await
+            .context("UDP relay connect failed")?;
+        let mut txid = [0u8; 12];
+        txid.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
+        let pkt = build_socks5_udp_stun_packet(host, port, &txid)?;
+        udp.send(&pkt)
+            .await
+            .with_context(|| format!("UDP send failed for {host}:{port}"))?;
+
+        let mut buf = [0u8; 1500];
+        loop {
+            let n = udp
+                .recv(&mut buf)
+                .await
+                .with_context(|| format!("UDP recv failed for {host}:{port}"))?;
+            if validate_socks5_udp_stun_reply(&buf[..n], &txid) {
+                return Ok(());
+            }
+            unexpected_payload = true;
+        }
+    };
+    timeout_at(overall_deadline, exchange)
+        .await
+        .with_context(|| format!("STUN probe timed out for {host}:{port}"))
+        .and_then(|result| result)
+        .map_err(|error| UdpProbeError::Target {
+            error: if unexpected_payload {
+                error.context(format!("unexpected UDP payload from {host}:{port}"))
+            } else {
+                error
+            },
+            unexpected_payload,
+        })
 }
 
 // ---- Geo lookup ----
@@ -1935,21 +2080,21 @@ pub async fn geo_check(entry: &ProxyEntry, provider_override: Option<String>) ->
     geo_check_via(Some(entry), provider_override).await
 }
 
-const GEO_PROVIDERS: [&str; 6] = [
+pub const GEO_PROVIDERS: [&str; 5] = [
     "ipwho.is",
     "geojs.io",
     "country.is",
     "bigdatacloud.com",
     "freeipapi.com",
-    "ipapi.is",
 ];
+pub const DEFAULT_GEO_PROVIDER: &str = GEO_PROVIDERS[0];
 
-fn normalize_geo_provider(provider: &str) -> &'static str {
+pub fn normalize_geo_provider(provider: &str) -> &'static str {
     GEO_PROVIDERS
         .iter()
         .copied()
         .find(|candidate| *candidate == provider)
-        .unwrap_or(GEO_PROVIDERS[0])
+        .unwrap_or(DEFAULT_GEO_PROVIDER)
 }
 
 /// Return every provider once, starting at the preferred provider and wrapping
@@ -2045,7 +2190,7 @@ async fn geo_check_via_until(
             settings::load()
                 .ok()
                 .and_then(|s| s.geo_checker)
-                .unwrap_or_else(|| "ipwho.is".into())
+                .unwrap_or_else(|| DEFAULT_GEO_PROVIDER.into())
         });
     let entry = entry.cloned();
     lookup_geo(
@@ -2054,7 +2199,7 @@ async fn geo_check_via_until(
         PREFERRED_GEO_HEAD_START,
         move |provider| {
             let entry = entry.clone();
-            async move { geo_check_provider(entry.as_ref(), provider.to_string()).await }
+            async move { geo_check_provider(entry.as_ref(), provider).await }
         },
     )
     .await
@@ -2204,7 +2349,7 @@ pub async fn check_for_launch(entry: &ProxyEntry, need_udp: bool) -> Result<Laun
 
     let geo = geo_check_via_until(Some(entry), None, deadline);
     let exit = exit_liveness(entry);
-    let udp = probe_udp(entry);
+    let udp = probe_udp_until(entry, deadline);
     tokio::pin!(geo, exit, udp);
     let mut geo_result = None;
     let mut exit_result = None;
@@ -2236,16 +2381,15 @@ pub async fn check_for_launch(entry: &ProxyEntry, need_udp: bool) -> Result<Laun
     }
 }
 
-async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Result<GeoInfo> {
-    let url = match provider.as_str() {
+async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: &str) -> Result<GeoInfo> {
+    let url = match provider {
         "ipwho.is" => "https://ipwho.is/",
         "geojs.io" => "https://get.geojs.io/v1/ip/geo.json",
         "country.is" => "https://api.country.is/?fields=city,subdivision,location,asn",
         "bigdatacloud.com" => {
             "https://api.bigdatacloud.net/data/reverse-geocode-client?localityLanguage=en"
         }
-        "freeipapi.com" => "https://free.freeipapi.com/api/json",
-        "ipapi.is" => "https://api.ipapi.is/",
+        "freeipapi.com" => "https://free.freeipapi.com/api/v1/json",
         _ => unreachable!("provider is normalized above"),
     };
 
@@ -2272,87 +2416,86 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
         None
     };
 
-    let s = |v: &serde_json::Value, k: &str| {
-        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
-    };
-    let f = |v: &serde_json::Value, k: &str| {
-        v.get(k).and_then(|x| {
-            x.as_f64()
-                .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
-        })
-    };
-    let path_s = |v: &serde_json::Value, path: &[&str]| {
-        let mut current = v;
-        for key in path {
-            let Some(next) = current.get(*key) else {
-                return String::new();
-            };
-            current = next;
-        }
-        current.as_str().unwrap_or("").to_string()
-    };
-    let path_f = |v: &serde_json::Value, path: &[&str]| {
-        let mut current = v;
-        for key in path {
-            current = current.get(*key)?;
-        }
-        current
-            .as_f64()
-            .or_else(|| current.as_str().and_then(|s| s.parse::<f64>().ok()))
-    };
+    parse_geo_provider_response(provider, &body, client_info.as_ref())
+}
 
-    let info = match provider.as_str() {
+fn normalize_country_code(code: &str) -> String {
+    let code = code.trim();
+    if code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        code.to_ascii_uppercase()
+    } else {
+        String::new()
+    }
+}
+
+fn parse_geo_provider_response(
+    provider: &str,
+    body: &serde_json::Value,
+    client_info: Option<&serde_json::Value>,
+) -> Result<GeoInfo> {
+    let text = |path: &str| body.pointer(path).and_then(|v| v.as_str()).unwrap_or("");
+    let location = if provider == "country.is" {
+        &body["location"]
+    } else {
+        body
+    };
+    let number = |key: &str| {
+        let value = location.get(key)?;
+        value.as_f64().or_else(|| value.as_str()?.parse().ok())
+    };
+    let latitude = number("latitude").filter(|value| (-90.0..=90.0).contains(value));
+    let longitude = number("longitude").filter(|value| (-180.0..=180.0).contains(value));
+    let accuracy_meters = |key| {
+        number(key)
+            .filter(|km| km.is_finite() && *km > 0.0)
+            .map(|km| km * 1000.0)
+    };
+    let info = match provider {
         "ipwho.is" => {
             if body.get("success").and_then(|v| v.as_bool()) == Some(false) {
-                anyhow::bail!("ipwho.is: {}", s(&body, "message"));
+                anyhow::bail!("ipwho.is: {}", text("/message"));
             }
             GeoInfo {
-                ip: s(&body, "ip"),
-                country: s(&body, "country"),
-                country_code: s(&body, "country_code"),
-                region: s(&body, "region"),
-                city: s(&body, "city"),
-                isp: path_s(&body, &["connection", "isp"]),
-                timezone: path_s(&body, &["timezone", "id"]),
-                latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
-                longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
+                ip: text("/ip").into(),
+                country: text("/country").into(),
+                country_code: normalize_country_code(text("/country_code")),
+                region: text("/region").into(),
+                city: text("/city").into(),
+                isp: text("/connection/isp").into(),
+                timezone: text("/timezone/id").into(),
+                latitude,
+                longitude,
                 accuracy_meters: None,
-                provider,
+                provider: provider.into(),
             }
         }
         "geojs.io" => GeoInfo {
-            ip: s(&body, "ip"),
-            country: s(&body, "country"),
-            country_code: s(&body, "country_code"),
-            region: s(&body, "region"),
-            city: s(&body, "city"),
-            isp: s(&body, "organization"),
-            timezone: s(&body, "timezone"),
-            latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
-            longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
-            accuracy_meters: f(&body, "accuracy")
-                .filter(|km| km.is_finite() && *km > 0.0)
-                .map(|km| km * 1000.0),
-            provider,
+            ip: text("/ip").into(),
+            country: text("/country").into(),
+            country_code: normalize_country_code(text("/country_code")),
+            region: text("/region").into(),
+            city: text("/city").into(),
+            isp: text("/organization").into(),
+            timezone: text("/timezone").into(),
+            latitude,
+            longitude,
+            accuracy_meters: accuracy_meters("accuracy"),
+            provider: provider.into(),
         },
         "country.is" => {
-            let country_code = s(&body, "country");
+            let country_code = normalize_country_code(text("/country"));
             GeoInfo {
-                ip: s(&body, "ip"),
+                ip: text("/ip").into(),
                 country: country_code.clone(),
                 country_code,
-                region: s(&body, "subdivision"),
-                city: s(&body, "city"),
-                isp: path_s(&body, &["asn", "organization"]),
-                timezone: path_s(&body, &["location", "time_zone"]),
-                latitude: path_f(&body, &["location", "latitude"])
-                    .filter(|value| (-90.0..=90.0).contains(value)),
-                longitude: path_f(&body, &["location", "longitude"])
-                    .filter(|value| (-180.0..=180.0).contains(value)),
-                accuracy_meters: path_f(&body, &["location", "accuracy_radius"])
-                    .filter(|km| km.is_finite() && *km > 0.0)
-                    .map(|km| km * 1000.0),
-                provider,
+                region: text("/subdivision").into(),
+                city: text("/city").into(),
+                isp: text("/asn/organization").into(),
+                timezone: text("/location/time_zone").into(),
+                latitude,
+                longitude,
+                accuracy_meters: accuracy_meters("accuracy_radius"),
+                provider: provider.into(),
             }
         }
         "bigdatacloud.com" => {
@@ -2375,28 +2518,29 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 .unwrap_or("")
                 .to_string();
             let city = {
-                let city = s(&body, "city");
+                let city = text("/city");
                 if city.is_empty() {
-                    s(&body, "locality")
+                    text("/locality")
                 } else {
                     city
                 }
             };
             GeoInfo {
                 ip: client_info
-                    .as_ref()
-                    .map(|v| s(v, "ipString"))
-                    .unwrap_or_default(),
-                country: s(&body, "countryName"),
-                country_code: s(&body, "countryCode"),
-                region: s(&body, "principalSubdivision"),
-                city,
+                    .and_then(|v| v.get("ipString"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                country: text("/countryName").into(),
+                country_code: normalize_country_code(text("/countryCode")),
+                region: text("/principalSubdivision").into(),
+                city: city.into(),
                 isp: String::new(),
                 timezone,
-                latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
-                longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
+                latitude,
+                longitude,
                 accuracy_meters: None,
-                provider,
+                provider: provider.into(),
             }
         }
         "freeipapi.com" => {
@@ -2411,47 +2555,17 @@ async fn geo_check_provider(entry: Option<&ProxyEntry>, provider: String) -> Res
                 .unwrap_or("")
                 .to_string();
             GeoInfo {
-                ip: s(&body, "ipAddress"),
-                country: s(&body, "countryName"),
-                country_code: s(&body, "countryCode"),
-                region: s(&body, "regionName"),
-                city: s(&body, "cityName"),
-                isp: s(&body, "asnOrganization"),
+                ip: text("/ipAddress").into(),
+                country: text("/countryName").into(),
+                country_code: normalize_country_code(text("/countryCode")),
+                region: text("/regionName").into(),
+                city: text("/cityName").into(),
+                isp: text("/asnOrganization").into(),
                 timezone,
-                latitude: f(&body, "latitude").filter(|value| (-90.0..=90.0).contains(value)),
-                longitude: f(&body, "longitude").filter(|value| (-180.0..=180.0).contains(value)),
+                latitude,
+                longitude,
                 accuracy_meters: None,
-                provider,
-            }
-        }
-        "ipapi.is" => {
-            if let Some(error) = body
-                .get("error")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                anyhow::bail!("ipapi.is: {error}");
-            }
-            let company = path_s(&body, &["company", "name"]);
-            let isp = if company.is_empty() {
-                path_s(&body, &["asn", "org"])
-            } else {
-                company
-            };
-            GeoInfo {
-                ip: s(&body, "ip"),
-                country: path_s(&body, &["location", "country"]),
-                country_code: path_s(&body, &["location", "country_code"]),
-                region: path_s(&body, &["location", "state"]),
-                city: path_s(&body, &["location", "city"]),
-                isp,
-                timezone: path_s(&body, &["location", "timezone"]),
-                latitude: path_f(&body, &["location", "latitude"])
-                    .filter(|value| (-90.0..=90.0).contains(value)),
-                longitude: path_f(&body, &["location", "longitude"])
-                    .filter(|value| (-180.0..=180.0).contains(value)),
-                accuracy_meters: None,
-                provider,
+                provider: provider.into(),
             }
         }
         _ => unreachable!("provider is normalized above"),
@@ -3209,6 +3323,10 @@ mod snapshot_tests {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+    use tokio::time::{timeout, Duration, Instant};
 
     #[tokio::test]
     async fn unresponsive_launch_has_one_deadline_and_releases_reservation() {
@@ -3276,45 +3394,15 @@ mod launch_tests {
         reply
     }
 
-    async fn spawn_mock_socks5_udp_proxy<F, Fut>(
-        handler: F,
-    ) -> (ProxyEntry, tokio::task::JoinHandle<()>)
-    where
-        F: FnOnce(tokio::net::UdpSocket) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send,
-    {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_port = tcp_listener.local_addr().unwrap().port();
-        let udp_relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let udp_port = udp_relay.local_addr().unwrap().port();
-
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = tcp_listener.accept().await.unwrap();
-            let mut greeting = [0u8; 3];
-            stream.read_exact(&mut greeting).await.unwrap();
-            assert_eq!(greeting, [0x05, 0x01, 0x00]);
-            stream.write_all(&[0x05, 0x00]).await.unwrap();
-
-            let mut assoc = [0u8; 10];
-            stream.read_exact(&mut assoc).await.unwrap();
-            assert_eq!(assoc[0..4], [0x05, 0x03, 0x00, 0x01]);
-            let mut reply = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0];
-            reply.extend_from_slice(&udp_port.to_be_bytes());
-            stream.write_all(&reply).await.unwrap();
-
-            handler(udp_relay).await;
-            let mut eof = [0u8; 1];
-            let _ = stream.read(&mut eof).await;
-        });
-
+    async fn mock_socks5_proxy(host: &str) -> (ProxyEntry, TcpListener) {
+        let listener = TcpListener::bind(endpoint_name(host, 0)).await.unwrap();
         let entry = ProxyEntry {
             id: String::new(),
             connection_version: Uuid::nil(),
             name: "mock-socks5".into(),
             kind: ProxyKind::Socks5,
-            host: "127.0.0.1".into(),
-            port: proxy_port,
+            host: host.into(),
+            port: listener.local_addr().unwrap().port(),
             username: String::new(),
             password: String::new(),
             credentials_unavailable: false,
@@ -3322,7 +3410,91 @@ mod launch_tests {
             country: String::new(),
             notes: String::new(),
         };
-        (entry, server)
+        (entry, listener)
+    }
+
+    async fn accept_greeting(listener: &TcpListener, method: u8) -> TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut greeting = [0u8; 3];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [0x05, 0x01, method]);
+        stream
+    }
+
+    async fn read_associate_request(stream: &mut TcpStream) {
+        let mut assoc = [0u8; 10];
+        stream.read_exact(&mut assoc).await.unwrap();
+        assert_eq!(assoc, [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+    }
+
+    // Only the first destination on this control connection receives service.
+    struct PinnedRelay {
+        control: TcpStream,
+        udp: UdpSocket,
+        peer: SocketAddr,
+        txid: [u8; 12],
+    }
+
+    impl PinnedRelay {
+        async fn accept(listener: &TcpListener, advertised: IpAddr, target: (&str, u16)) -> Self {
+            let mut control = accept_greeting(listener, 0).await;
+            control.write_all(&[5, 0]).await.unwrap();
+            read_associate_request(&mut control).await;
+            let udp = UdpSocket::bind((listener.local_addr().unwrap().ip(), 0))
+                .await
+                .unwrap();
+            let mut reply = vec![5, 0, 0];
+            match advertised {
+                IpAddr::V4(ip) => {
+                    reply.push(1);
+                    reply.extend_from_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    reply.push(4);
+                    reply.extend_from_slice(&ip.octets());
+                }
+            }
+            reply.extend_from_slice(&udp.local_addr().unwrap().port().to_be_bytes());
+            control.write_all(&reply).await.unwrap();
+            let mut buf = [0u8; 512];
+            let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let txid = assert_socks5_udp_stun_request(&buf[..n], target.0, target.1);
+            Self {
+                control,
+                udp,
+                peer,
+                txid,
+            }
+        }
+
+        async fn send(&self, reply: &[u8]) {
+            self.udp.send_to(reply, self.peer).await.unwrap();
+        }
+
+        fn expect_open(&self, name: &str) {
+            // After UDP_ASSOCIATE the control stream must stay open and idle.
+            match self.control.try_read(&mut [0]) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                result => {
+                    panic!("{name} control stream not open and idle before STUN reply: {result:?}")
+                }
+            }
+        }
+
+        async fn expect_close(mut self) {
+            assert_eq!(self.control.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
+    async fn run_mock_probe(
+        probe: impl std::future::Future<Output = Result<u128>>,
+        server: impl std::future::Future<Output = ()>,
+    ) -> Result<u128> {
+        timeout(PROXY_TEST_TIMEOUT + Duration::from_secs(2), async {
+            tokio::join!(probe, server).0
+        })
+        .await
+        .expect("probe and all control connections must finish")
     }
 
     fn assert_socks5_udp_stun_request(
@@ -3346,68 +3518,211 @@ mod launch_tests {
 
     #[tokio::test]
     async fn socks5_udp_probe_rejects_bad_txid_and_malformed_stun_replies() {
-        let (entry, server) = spawn_mock_socks5_udp_proxy(|udp_relay| async move {
-            let mut buf = [0u8; 512];
-            let (n, peer) = udp_relay.recv_from(&mut buf).await.unwrap();
-            let txid = assert_socks5_udp_stun_request(&buf[..n], "stun-probe.invalid", 19302);
-            // 1) Wrong txid, 2) Missing XOR-MAPPED-ADDRESS, 3) Well-formed trailing TLV beyond declared length.
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let targets = [("first.invalid", 19302), ("silent.invalid", 3478)];
+        let server = async {
+            let first =
+                PinnedRelay::accept(&listener, Ipv4Addr::UNSPECIFIED.into(), targets[0]).await;
+            let mut wrong = first.txid;
+            wrong[0] ^= 1;
             let extra_tlv = [0x80, 0x22, 0x00, 0x04, b't', b'e', b's', b't'];
-            udp_relay
-                .send_to(&build_mock_stun_reply(&[0xAA; 12], true, &[]), peer)
-                .await
-                .unwrap();
-            udp_relay
-                .send_to(&build_mock_stun_reply(&txid, false, &[]), peer)
-                .await
-                .unwrap();
-            udp_relay
-                .send_to(&build_mock_stun_reply(&txid, true, &extra_tlv), peer)
-                .await
-                .unwrap();
-        })
-        .await;
-
-        let error = probe_udp_with_targets(
+            for malformed in [
+                build_mock_stun_reply(&wrong, true, &[]),
+                build_mock_stun_reply(&first.txid, false, &[]),
+                build_mock_stun_reply(&first.txid, true, &extra_tlv),
+            ] {
+                assert!(!validate_socks5_udp_stun_reply(&malformed, &first.txid));
+                first.send(&malformed).await;
+            }
+            let second =
+                PinnedRelay::accept(&listener, Ipv4Addr::LOCALHOST.into(), targets[1]).await;
+            tokio::join!(first.expect_close(), second.expect_close());
+        };
+        let probe = probe_udp_with_targets_until(
             &entry,
-            &[("stun-probe.invalid", 19302)],
-            std::time::Duration::from_millis(200),
-            std::time::Duration::from_millis(250),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("unexpected UDP payload"));
-        server.await.unwrap();
+            &targets,
+            Duration::from_millis(200),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let error = run_mock_probe(probe, server).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unexpected UDP payload from first.invalid:19302"
+        );
+    }
+
+    async fn probe_two_pinned_relays(reply_from_first: bool) {
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let server = async {
+            let mut first =
+                PinnedRelay::accept(&listener, Ipv4Addr::UNSPECIFIED.into(), STUN_TARGETS[0]).await;
+            // RFC 1928 §6: closing the TCP connection ends its UDP association.
+            let second = tokio::select! {
+                biased;
+                result = first.control.read_u8() => {
+                    panic!("first control stream changed before second request: {result:?}");
+                }
+                relay = PinnedRelay::accept(
+                    &listener, Ipv4Addr::LOCALHOST.into(), STUN_TARGETS[1]
+                ) => relay,
+            };
+            assert_ne!(first.peer, second.peer);
+            assert_ne!(first.txid, second.txid);
+            first.expect_open("first");
+            second.expect_open("second");
+            let replying = if reply_from_first { &first } else { &second };
+            replying
+                .send(&build_mock_stun_reply(&replying.txid, true, &[]))
+                .await;
+            tokio::join!(first.expect_close(), second.expect_close());
+        };
+        let elapsed = run_mock_probe(probe_udp(&entry), server).await.unwrap();
+        assert!(elapsed >= UDP_PROBE_STAGGER_INTERVAL.as_millis());
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_uses_independent_associations_when_first_target_drops_packets() {
+        probe_two_pinned_relays(false).await;
     }
 
     #[tokio::test]
     async fn socks5_udp_probe_accepts_late_valid_reply_from_earlier_target() {
-        let (entry, server) = spawn_mock_socks5_udp_proxy(|udp_relay| async move {
-            let mut buf = [0u8; 512];
-            let (n1, peer) = udp_relay.recv_from(&mut buf).await.unwrap();
-            let txid1 = assert_socks5_udp_stun_request(&buf[..n1], "first.invalid", 19302);
+        probe_two_pinned_relays(true).await;
+    }
 
-            // Wait for the second target request, then pause past its nominal per-target window
-            // so the reply arrives during the remaining global deadline.
-            let (n2, _) = udp_relay.recv_from(&mut buf).await.unwrap();
-            let _txid2 = assert_socks5_udp_stun_request(&buf[..n2], "second.invalid", 3478);
-            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
-
-            udp_relay
-                .send_to(&build_mock_stun_reply(&txid1, true, &[]), peer)
-                .await
-                .unwrap();
+    #[tokio::test]
+    async fn socks5_udp_probe_stops_after_one_refused_association() {
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let probe = tokio::spawn(async move { probe_udp(&entry).await });
+        timeout(PROXY_TEST_TIMEOUT, async {
+            let mut stream = accept_greeting(&listener, 0).await;
+            stream.write_all(&[5, 0]).await.unwrap();
+            read_associate_request(&mut stream).await;
+            stream.write_all(&[5, 7, 0, 1]).await.unwrap();
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("opened another connection after UDP_ASSOCIATE refusal"),
+                result = probe => assert_eq!(result.unwrap().unwrap_err().to_string(), "UDP_ASSOCIATE refused (rep=0x7)"),
+            }
         })
-        .await;
-
-        let elapsed = probe_udp_with_targets(
-            &entry,
-            &[("first.invalid", 19302), ("second.invalid", 3478)],
-            std::time::Duration::from_millis(120),
-            std::time::Duration::from_secs(2),
-        )
         .await
         .unwrap();
-        assert!(elapsed < 2_000);
-        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_advances_immediately_on_target_error() {
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let targets = [("", 19302), ("valid.invalid", 3478)];
+        let server = async {
+            let mut first = accept_greeting(&listener, 0).await;
+            first.write_all(&[5, 0]).await.unwrap();
+            read_associate_request(&mut first).await;
+            first
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 1, 1])
+                .await
+                .unwrap();
+            assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+            let second =
+                PinnedRelay::accept(&listener, Ipv4Addr::LOCALHOST.into(), targets[1]).await;
+            second
+                .send(&build_mock_stun_reply(&second.txid, true, &[]))
+                .await;
+            second.expect_close().await;
+        };
+        // The stagger would fall outside the budget unless the first error advances it.
+        let probe = probe_udp_with_targets_until(
+            &entry,
+            &targets,
+            PROXY_TEST_TIMEOUT,
+            Instant::now() + Duration::from_secs(3),
+        );
+        run_mock_probe(probe, server).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_handles_ipv6_and_unspecified_relays() {
+        for ip in [Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED] {
+            let (entry, listener) = mock_socks5_proxy("[::1]").await;
+            let server = async {
+                let relay = PinnedRelay::accept(&listener, ip.into(), STUN_TARGETS[0]).await;
+                relay
+                    .send(&build_mock_stun_reply(&relay.txid, true, &[]))
+                    .await;
+                relay.expect_close().await;
+            };
+            run_mock_probe(probe_udp(&entry), server).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_classifies_handshake_and_association_errors() {
+        for (greeting, auth_status, expected) in [
+            ([4, 0], None, "not SOCKS5"),
+            ([5, 0xff], None, "no acceptable auth method"),
+            ([5, 2], Some(1), "auth failed"),
+            ([5, 2], Some(0), "unsupported ATYP in UDP reply"),
+        ] {
+            let (mut entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+            let method = if auth_status.is_some() { 2 } else { 0 };
+            if method == 2 {
+                entry.username = "a".into();
+                entry.password = "b".into();
+            }
+            let server = async {
+                let mut stream = accept_greeting(&listener, method).await;
+                stream.write_all(&greeting).await.unwrap();
+                if let Some(status) = auth_status {
+                    let mut auth = [0; 5];
+                    stream.read_exact(&mut auth).await.unwrap();
+                    assert_eq!(auth, [1, 1, b'a', 1, b'b']);
+                    stream.write_all(&[1, status]).await.unwrap();
+                    if status == 0 {
+                        read_associate_request(&mut stream).await;
+                        stream.write_all(&[5, 0, 0, 3]).await.unwrap();
+                    }
+                }
+            };
+            let probe = probe_udp_single_target(
+                &entry,
+                STUN_TARGETS[0],
+                Instant::now() + PROXY_TEST_TIMEOUT,
+            );
+            let (result, ()) = timeout(PROXY_TEST_TIMEOUT, async { tokio::join!(probe, server) })
+                .await
+                .unwrap();
+            let Err(UdpProbeError::Proxy(error)) = result else {
+                panic!("expected a proxy error: {result:?}");
+            };
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_respects_remaining_launch_budget() {
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let server = async {
+            let mut stream = accept_greeting(&listener, 0).await;
+            tokio::select! {
+                _ = listener.accept() => panic!("started a target outside the remaining budget"),
+                result = stream.read_u8() => assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof),
+            }
+        };
+        let error = timeout(
+            Duration::from_secs(3),
+            run_mock_probe(probe_udp_until(&entry, deadline), server),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.to_string(), PROXY_TEST_TIMEOUT_ERROR);
+        assert!(Instant::now() >= deadline);
+        assert_eq!(
+            probe_udp_until(&entry, deadline)
+                .await
+                .unwrap_err()
+                .to_string(),
+            PROXY_TEST_TIMEOUT_ERROR
+        );
     }
 }

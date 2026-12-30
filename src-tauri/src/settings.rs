@@ -94,7 +94,7 @@ impl Default for SettingsDisk {
     fn default() -> Self {
         Self {
             theme: default_theme(),
-            geo_checker: Some("ipwho.is".into()),
+            geo_checker: Some(crate::proxy::DEFAULT_GEO_PROVIDER.into()),
             screen_resolution_mode: Some("fingerprint".into()),
             minimize_to_tray: default_minimize_to_tray(),
             api_enabled: default_api_enabled(),
@@ -107,19 +107,8 @@ impl Default for SettingsDisk {
 }
 
 fn normalize(mut settings: Settings) -> Settings {
-    if !matches!(
-        settings.geo_checker.as_deref(),
-        Some(
-            "ipwho.is"
-                | "geojs.io"
-                | "country.is"
-                | "bigdatacloud.com"
-                | "freeipapi.com"
-                | "ipapi.is"
-        )
-    ) {
-        settings.geo_checker = Some("ipwho.is".into());
-    }
+    let provider = settings.geo_checker.as_deref().unwrap_or_default();
+    settings.geo_checker = Some(crate::proxy::normalize_geo_provider(provider).into());
     // Keep an invalid saved proxy visible so the settings page can report it;
     // only the blank/legacy value falls back to the documented default.
     settings.download_proxy = crate::download::canonical(&settings.download_proxy);
@@ -171,7 +160,7 @@ fn load_unlocked() -> Result<LoadedSettings> {
     if !path.exists() {
         let public = Settings {
             theme: default_theme(),
-            geo_checker: Some("ipwho.is".into()),
+            geo_checker: Some(crate::proxy::DEFAULT_GEO_PROVIDER.into()),
             screen_resolution_mode: Some("fingerprint".into()),
             minimize_to_tray: default_minimize_to_tray(),
             api_enabled: default_api_enabled(),
@@ -267,16 +256,55 @@ mod tests {
 
     #[test]
     fn unknown_geo_provider_is_normalized() {
-        let normalized = normalize(Settings {
+        let mut settings = public(&SettingsDisk::default());
+        for provider in [None, Some(""), Some("unknown"), Some("ipapi.is")] {
+            settings.geo_checker = provider.map(String::from);
+            assert_eq!(
+                normalize(settings.clone()).geo_checker.as_deref(),
+                Some(crate::proxy::DEFAULT_GEO_PROVIDER)
+            );
+        }
+        for provider in crate::proxy::GEO_PROVIDERS {
+            settings.geo_checker = Some(provider.into());
+            assert_eq!(normalize(settings.clone()), settings);
+        }
+    }
+
+    #[test]
+    fn protected_settings_normalize_removed_provider_in_memory_until_save() {
+        let _store = store::TestStore::new();
+        let path = store::settings_path().unwrap();
+        let secret = generate_secret();
+        let mut expected = Settings {
             theme: "dark".into(),
-            geo_checker: Some("unknown".into()),
-            screen_resolution_mode: None,
+            geo_checker: Some("ipapi.is".into()),
+            screen_resolution_mode: Some("real".into()),
             minimize_to_tray: false,
-            api_enabled: true,
-            api_port: 1,
-            download_proxy: "system".into(),
-        });
-        assert_eq!(normalized.geo_checker.as_deref(), Some("ipwho.is"));
+            api_enabled: false,
+            api_port: 40325,
+            download_proxy: "direct".into(),
+        };
+        let disk = protected_disk(expected.clone(), &secret).unwrap();
+        let bytes = serde_json::to_vec_pretty(&disk).unwrap();
+        store::atomic_write_sensitive(&path, &bytes).unwrap();
+
+        expected.geo_checker = Some(crate::proxy::DEFAULT_GEO_PROVIDER.into());
+        let loaded = ensure_secret().unwrap();
+        assert_eq!(loaded.public, expected);
+        assert_eq!(loaded.api_secret, secret);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(store::backup_path(&path).unwrap()).unwrap(),
+            bytes
+        );
+
+        save(&loaded.public).unwrap();
+        let saved: SettingsDisk = store::load_json_with_backup(&path).unwrap();
+        assert_eq!(saved.geo_checker, expected.geo_checker);
+        assert!(saved.api_secret.is_none() && saved.api_secret_protected.is_some());
+        let reloaded = ensure_secret().unwrap();
+        assert_eq!(reloaded.public, expected);
+        assert_eq!(reloaded.api_secret, secret);
     }
 
     #[test]

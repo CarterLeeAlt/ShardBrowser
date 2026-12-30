@@ -4763,14 +4763,13 @@ function SettingsView({ workspaceBackup, portableLogin }: {
         <PortableLoginCard controls={portableLogin} />
         <div className="card settings-card">
           <h3>{tr("Proxy geo checker")}</h3>
-          <p className="muted">{tr("Preferred public IP geolocation provider. If it fails or responds slowly, other providers are queried within the same five-second budget.")}</p>
+          <p className="muted">{tr("Preferred public IP geolocation provider. If it fails, responds slowly, or omits required location details, other providers are queried within the same five-second budget.")}</p>
           <NativeSelectField label={tr("Preferred provider")} value={s.geo_checker ?? "ipwho.is"} onChange={(e) => setS({ ...s, geo_checker: e.target.value })}>
             <option value="ipwho.is">{tr("ipwho.is (1k/day, HTTPS)")}</option>
             <option value="geojs.io">{tr("geojs.io (no rate limits, HTTPS)")}</option>
             <option value="country.is">{tr("country.is (10 req/s, HTTPS)")}</option>
             <option value="bigdatacloud.com">{tr("BigDataCloud (client-side fair use, HTTPS)")}</option>
             <option value="freeipapi.com">{tr("freeipapi.com (60 req/min, HTTPS)")}</option>
-            <option value="ipapi.is">{tr("ipapi.is (1k/day, HTTPS)")}</option>
           </NativeSelectField>
         </div>
 
