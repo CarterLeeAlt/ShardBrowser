@@ -151,62 +151,124 @@ def _resolve_proxy(host, port, deadline):
 
 def _probe_sessions(addresses, auth, started, deadline, stagger):
     outcomes = queue.Queue()
-    workers = []
-    targets = iter(_STUN_TARGETS)
-    pending = next(targets, None)
+    targets = list(_STUN_TARGETS)
+    target_index = 0
     next_start = time.monotonic()
-    active = 0
+    sessions = {}
+    next_session_id = 0
     concurrent_allowed = True
     has_associated = False
-    cancel, wake = socket.socketpair()
+    cutover = None
 
-    def run(target):
-        outcomes.put(_probe_target(addresses, auth, target, deadline, cancel))
+    def start_session(target):
+        nonlocal next_session_id
+        session_id = next_session_id
+        next_session_id += 1
+        cancel, wake = socket.socketpair()
 
-    with cancel, wake:
-        try:
-            while True:
-                try:
-                    status, received = outcomes.get_nowait()
-                except queue.Empty:
-                    now = time.monotonic()
-                    if now >= deadline or (not active and pending is None):
-                        return None
-                    can_start = pending is not None and (concurrent_allowed or not active)
-                    if can_start and now >= next_start:
-                        worker = threading.Thread(target=run, args=(pending,))
-                        worker.start()
-                        workers.append(worker)
-                        active += 1
-                        pending = next(targets, None)
-                        next_start = now + stagger
-                        continue
-                    wait_until = min(deadline, next_start) if can_start else deadline
-                    try:
-                        status, received = outcomes.get(timeout=wait_until - now)
-                    except queue.Empty:
-                        continue
-                active -= 1
-                if status == "success":
-                    return (received - started) * 1000.0
-                if status == "protocol":
-                    return None
-                if status == "transport":
-                    if not active and not has_associated:
-                        return None
-                    if active:
-                        # A proxy may limit concurrent connections. Continue one at a time.
-                        concurrent_allowed = False
-                    elif not concurrent_allowed:
-                        next_start = time.monotonic()
-                if status == "target":
-                    has_associated = True
-                    next_start = time.monotonic()
-        finally:
-            # EOF wakes all workers at once; they close their own sockets.
+        def run():
+            try:
+                status, received = _probe_target(addresses, auth, target, deadline, cancel)
+            finally:
+                cancel.close()
+            outcomes.put((session_id, status, received))
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        sessions[session_id] = (wake, thread)
+
+    def finish_session(session_id):
+        wake, thread = sessions.pop(session_id)
+        thread.join()
+        wake.close()
+
+    def cancel_all_sessions():
+        for session_id in list(sessions):
+            wake, thread = sessions.pop(session_id)
             wake.close()
-            for worker in workers:
-                worker.join()
+            thread.join()
+
+    def arm_cutover(now):
+        nonlocal cutover
+        if cutover is not None or concurrent_allowed or not sessions:
+            return
+        remaining_targets = len(targets) - target_index
+        if remaining_targets <= 0:
+            return
+        remaining_budget = max(0.0, deadline - now)
+        cutover = now + min(stagger, remaining_budget / (remaining_targets + 1))
+
+    try:
+        while True:
+            session_id = None
+            try:
+                session_id, status, received = outcomes.get_nowait()
+            except queue.Empty:
+                pass
+
+            if session_id is None:
+                now = time.monotonic()
+                if now >= deadline:
+                    return None
+                if cutover is not None and now >= cutover:
+                    cutover = None
+                    if not concurrent_allowed and sessions and target_index < len(targets):
+                        # The remaining budget cannot all go to a silent serial session.
+                        cancel_all_sessions()
+                        next_start = time.monotonic()
+                        continue
+                can_start = (
+                    target_index < len(targets)
+                    and (concurrent_allowed or not sessions)
+                    and now >= next_start
+                )
+                if can_start:
+                    if not sessions:
+                        cutover = None
+                    target = targets[target_index]
+                    target_index += 1
+                    start_session(target)
+                    next_start = now + stagger
+                    if not concurrent_allowed and target_index < len(targets):
+                        arm_cutover(now)
+                    continue
+                if not sessions and target_index >= len(targets):
+                    return None
+                wait_until = deadline
+                if target_index < len(targets) and (concurrent_allowed or not sessions):
+                    wait_until = min(wait_until, next_start)
+                if cutover is not None:
+                    wait_until = min(wait_until, cutover)
+                try:
+                    session_id, status, received = outcomes.get(
+                        timeout=max(0.0, wait_until - time.monotonic())
+                    )
+                except queue.Empty:
+                    continue
+
+            if session_id not in sessions:
+                continue
+            finish_session(session_id)
+            if status == "success":
+                return (received - started) * 1000.0
+            if status == "protocol":
+                return None
+            if status == "transport":
+                if not sessions and not has_associated:
+                    return None
+                if sessions:
+                    # A proxy may limit concurrent connections. Continue one at a time.
+                    concurrent_allowed = False
+                    arm_cutover(time.monotonic())
+                elif not concurrent_allowed:
+                    next_start = time.monotonic()
+            if status == "target":
+                has_associated = True
+                next_start = time.monotonic()
+            if not sessions:
+                cutover = None
+    finally:
+        cancel_all_sessions()
 
 
 def _wait(deadline, cancel, readers=(), writer=None, connecting=False):
@@ -277,14 +339,23 @@ def _associate(tcp, auth, deadline, cancel):
             data.extend(chunk)
         return data
 
-    method = 2 if auth else 0
-    send(bytes([5, 1, method]))
-    if read(2) != bytes([5, method]):
-        raise _ProtocolRejected("SOCKS5 authentication method rejected")
     if auth:
-        send(auth)
-        if read(2) != b"\x01\x00":
-            raise _ProtocolRejected("SOCKS5 auth failed")
+        send(b"\x05\x02\x00\x02")
+        selected = read(2)
+        if selected == b"\x05\x00":
+            pass
+        elif selected == b"\x05\x02":
+            send(auth)
+            if read(2) != b"\x01\x00":
+                raise _ProtocolRejected("SOCKS5 auth failed")
+        elif selected[:1] != b"\x05":
+            raise _ProtocolRejected("not SOCKS5")
+        else:
+            raise _ProtocolRejected("SOCKS5 authentication method rejected")
+    else:
+        send(b"\x05\x01\x00")
+        if read(2) != b"\x05\x00":
+            raise _ProtocolRejected("SOCKS5 authentication method rejected")
     send(_ASSOCIATE_REQUEST)
     header = read(4)
     if header[:3] != b"\x05\x00\x00":

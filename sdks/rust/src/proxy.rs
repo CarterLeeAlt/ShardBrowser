@@ -110,6 +110,14 @@ enum ProbeError {
     Deadline(Option<anyhow::Error>),
 }
 
+fn serial_cutover_delay(
+    stagger: Duration,
+    remaining_budget: Duration,
+    remaining_targets: usize,
+) -> Duration {
+    stagger.min(remaining_budget / (remaining_targets as u32 + 1))
+}
+
 async fn probe_udp_with_targets(
     entry: &ParsedProxy,
     targets: &[(&'static str, u16)],
@@ -141,26 +149,78 @@ async fn probe_udp_with_targets(
     let mut has_associated = false;
     let mut last_error = None;
     let mut unexpected = None;
+    let mut cutover: Option<Instant> = None;
 
     // A relay may pin an association to its first destination. Keep each
     // association alive while the next one starts on its own connection.
     loop {
+        if let Some(at) = cutover {
+            if Instant::now() >= at {
+                cutover = None;
+                if !concurrent_allowed && !sessions.is_empty() && !targets.as_slice().is_empty() {
+                    sessions.abort_all();
+                    while let Some(joined) = sessions.join_next().await {
+                        match joined {
+                            Ok(Ok(())) => {
+                                let elapsed = started.elapsed().as_millis();
+                                sessions.shutdown().await;
+                                return Ok(elapsed);
+                            }
+                            Ok(Err(ProbeError::Protocol(error))) => {
+                                sessions.shutdown().await;
+                                return Err(error);
+                            }
+                            Ok(Err(ProbeError::Transport(error))) => {
+                                last_error = Some(error);
+                            }
+                            Ok(Err(ProbeError::Target(error))) => {
+                                has_associated = true;
+                                last_error = Some(error);
+                            }
+                            Ok(Err(ProbeError::Deadline(error))) => {
+                                if error.is_some() {
+                                    unexpected = error;
+                                }
+                            }
+                            Err(error) if error.is_cancelled() => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    next_start = Instant::now();
+                }
+            }
+        }
         let can_start = (concurrent_allowed || sessions.is_empty())
             && !targets.as_slice().is_empty()
             && next_start.max(Instant::now()) < deadline;
+        let cutover_deadline = cutover.unwrap_or(deadline);
         let result = tokio::select! {
             biased;
             Some(result) = sessions.join_next(), if !sessions.is_empty() => result?,
             _ = sleep_until(next_start), if can_start => {
                 let now = Instant::now();
                 if now < deadline {
+                    if sessions.is_empty() {
+                        cutover = None;
+                    }
                     let target = *targets.next().expect("pending STUN target");
                     let entry = entry.clone();
                     sessions.spawn(async move { probe_target(&entry, target, deadline).await });
                     next_start = now + stagger;
+                    if !concurrent_allowed && cutover.is_none() && !targets.as_slice().is_empty() {
+                        let remaining_budget = deadline.saturating_duration_since(now);
+                        cutover = Some(
+                            now + serial_cutover_delay(
+                                stagger,
+                                remaining_budget,
+                                targets.as_slice().len(),
+                            ),
+                        );
+                    }
                 }
                 continue;
             }
+            _ = sleep_until(cutover_deadline), if cutover.is_some() => continue,
             else => break,
         };
         match result {
@@ -180,6 +240,17 @@ async fn probe_udp_with_targets(
                 // A proxy may limit concurrent connections. Continue one at a time.
                 if !sessions.is_empty() {
                     concurrent_allowed = false;
+                    if cutover.is_none() && !targets.as_slice().is_empty() {
+                        let now = Instant::now();
+                        let remaining_budget = deadline.saturating_duration_since(now);
+                        cutover = Some(
+                            now + serial_cutover_delay(
+                                stagger,
+                                remaining_budget,
+                                targets.as_slice().len(),
+                            ),
+                        );
+                    }
                 } else if !concurrent_allowed {
                     next_start = Instant::now();
                 }
@@ -195,6 +266,9 @@ async fn probe_udp_with_targets(
                     unexpected = error;
                 }
             }
+        }
+        if sessions.is_empty() {
+            cutover = None;
         }
     }
     Err(unexpected
@@ -619,6 +693,8 @@ mod tests {
 
     async fn probe_after_second_connection_drops(reply_from_first: bool) {
         let (entry, listener) = mock_proxy(Ipv4Addr::LOCALHOST.into()).await;
+        let stagger = Duration::from_millis(200);
+        let budget = Duration::from_millis(1600);
         let server = async {
             let mut first = Relay::accept(
                 &listener,
@@ -631,8 +707,8 @@ mod tests {
             let (second, _) = listener.accept().await.unwrap();
             drop(second);
 
-            // Wait past the next stagger: no third connection and no EOF on the first.
-            assert!(timeout(STAGGER * 2, async {
+            // Stay inside the serial cutover window: no third connection and no EOF on the first.
+            assert!(timeout(stagger / 2, async {
                 tokio::select! {
                     _ = listener.accept() => panic!("opened a third connection after the transport failure"),
                     result = first.tcp.read_u8() => panic!("first control became readable: {result:?}"),
@@ -648,7 +724,7 @@ mod tests {
             } else {
                 drop(first.tcp);
                 let mut third = timeout(
-                    STAGGER,
+                    stagger,
                     Relay::accept(
                         &listener,
                         Ipv4Addr::LOCALHOST.into(),
@@ -669,7 +745,7 @@ mod tests {
             }
         };
         run(
-            probe_udp_with_targets(&entry, &STUN_TARGETS, STAGGER, BUDGET),
+            probe_udp_with_targets(&entry, &STUN_TARGETS, stagger, budget),
             server,
         )
         .await
@@ -684,6 +760,51 @@ mod tests {
     #[tokio::test]
     async fn serial_fallback_resumes_after_first_association_closes() {
         probe_after_second_connection_drops(false).await;
+    }
+
+    #[tokio::test]
+    async fn serial_cutover_replaces_silent_session_within_budget() {
+        let (entry, listener) = mock_proxy(Ipv4Addr::LOCALHOST.into()).await;
+        let stagger = Duration::from_millis(200);
+        let budget = Duration::from_millis(1500);
+        let started = Instant::now();
+        let server = async {
+            let mut first = Relay::accept(
+                &listener,
+                Ipv4Addr::LOCALHOST.into(),
+                STUN_TARGETS[0],
+                false,
+            )
+            .await;
+            first.expect_open();
+            let (second, _) = listener.accept().await.unwrap();
+            drop(second);
+            timeout(stagger * 2, expect_close(&mut first.tcp))
+                .await
+                .expect("silent first association must be cut over");
+            first.expect_udp_closed().await;
+            let mut third = Relay::accept(
+                &listener,
+                Ipv4Addr::LOCALHOST.into(),
+                STUN_TARGETS[2],
+                false,
+            )
+            .await;
+            third
+                .send(&stun_reply(IPV4_WRAPPER, &third.txid, MAPPED_V4))
+                .await;
+            expect_close(&mut third.tcp).await;
+            third.expect_udp_closed().await;
+        };
+        let elapsed = run(
+            probe_udp_with_targets(&entry, &STUN_TARGETS, stagger, budget),
+            server,
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= stagger);
+        assert!(started.elapsed() < budget);
+        assert!(elapsed < budget.as_millis());
     }
 
     #[tokio::test]

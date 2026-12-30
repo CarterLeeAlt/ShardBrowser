@@ -70,14 +70,16 @@ class MockProxy:
         tcp, _ = self.listener.accept()
         tcp = self.stack.enter_context(tcp)
         tcp.settimeout(2)
-        self.test.assertEqual(read_exact(tcp, 3), bytes([5, 1, method]))
+        greeting = b"\x05\x02\x00\x02" if method == 2 else b"\x05\x01\x00"
+        self.test.assertEqual(read_exact(tcp, len(greeting)), greeting)
         return tcp
 
-    def associate(self, index, unspecified=False, auth=False, previous=None, advertised=None):
+    def associate(self, index, unspecified=False, auth=False, previous=None, advertised=None, selected=None):
         method = 2 if auth else 0
         tcp = self.accept(method, previous)
-        tcp.sendall(bytes([5, method]))
-        if auth:
+        chosen = method if selected is None else selected
+        tcp.sendall(bytes([5, chosen]))
+        if auth and chosen == 2:
             self.test.assertEqual(read_exact(tcp, 11), b"\x01\x04user\x04pass")
             tcp.sendall(b"\x01\x00")
         self.test.assertEqual(read_exact(tcp, 10), ASSOCIATE)
@@ -146,8 +148,8 @@ class ProbeUdpTests(unittest.TestCase):
             second, _ = mock.listener.accept()
             second.close()
 
-            # Wait past the next stagger without a third connection or EOF on the first.
-            self.assertFalse(select.select([first, mock.listener], [], [], 0.35)[0])
+            # Wait inside the serial cutover window without a third connection or EOF on the first.
+            self.assertFalse(select.select([first, mock.listener], [], [], 0.12)[0])
             if not reply_from_first:
                 first.shutdown(socket.SHUT_WR)
                 winner, udp, winner_peer, txn = mock.associate(2)
@@ -166,6 +168,46 @@ class ProbeUdpTests(unittest.TestCase):
 
     def test_serial_fallback_resumes_after_first_association_closes(self):
         self._probe_after_second_connection_drops(reply_from_first=False)
+
+    def test_serial_cutover_releases_silent_first_session_for_third_target(self):
+        with ExitStack() as stack:
+            mock = MockProxy(self, stack)
+            started = time.monotonic()
+            future = mock.start(0.9)
+            first, _, first_peer, _ = mock.associate(0)
+            second, _ = mock.listener.accept()
+            second.close()
+            self.assertEqual(first.recv(1), b"")
+            self.assertLess(time.monotonic() - started, 0.9)
+            mock.expect_udp_closed(first_peer)
+            third, udp, third_peer, txn = mock.associate(2)
+            udp.sendto(stun_reply(txn), third_peer)
+            self.assertIsNotNone(future.result(timeout=2))
+            self.assertEqual(third.recv(1), b"")
+            mock.expect_udp_closed(third_peer)
+            mock.expect_no_more_connections()
+
+    def test_credentials_select_no_auth_and_skip_subnegotiation(self):
+        with ExitStack() as stack:
+            mock = MockProxy(self, stack, user_info="user:pass@")
+            future = mock.start(1.2)
+            _, udp, peer, txn = mock.associate(0, auth=True, selected=0)
+            udp.sendto(stun_reply(txn), peer)
+            self.assertIsNotNone(future.result(timeout=2))
+            mock.expect_no_more_connections()
+
+    def test_credentials_unsupported_method_short_circuits(self):
+        for hello in (b"\x05\xff", b"\x05\x01", b"\x04\x00"):
+            with self.subTest(hello=hello), ExitStack() as stack:
+                mock = MockProxy(self, stack, user_info="user:pass@")
+                started = time.monotonic()
+                future = mock.start(1.5)
+                tcp = mock.accept(2)
+                tcp.sendall(hello)
+                self.assertIsNone(future.result(timeout=2))
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertEqual(tcp.recv(1), b"")
+                mock.expect_no_more_connections()
 
     def test_first_connection_dropped_before_reply_does_not_retry(self):
         with ExitStack() as stack:

@@ -63,7 +63,7 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
   const user = Buffer.from(p.username ?? "");
   const password = Buffer.from(p.password ?? "");
   if (user.length > 255 || password.length > 255 || (!user.length && password.length)) return null;
-  const method = user.length ? 2 : 0;
+  const greeting = user.length ? Buffer.from([5, 2, 0, 2]) : Buffer.from([5, 1, 0]);
   const auth = Buffer.concat([Buffer.from([1, user.length]), user, Buffer.from([password.length]), password]);
   const host = p.host.replace(/^\[(.*)\]$/, "$1");
   const stagger = Math.min(1500, timeoutMs / STUN_TARGETS.length);
@@ -73,14 +73,21 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
     const active = new Set<() => void>();
     let overall: NodeJS.Timeout;
     let next: NodeJS.Timeout | undefined;
+    let cutover: NodeJS.Timeout | undefined;
     let targetIndex = 0;
     let concurrentAllowed = true;
     let hasAssociated = false;
     let finished = false;
 
+    function clearCutover() {
+      clearTimeout(cutover);
+      cutover = undefined;
+    }
+
     function finish(result: number | null) {
       if (finished) return;
       finished = true;
+      clearCutover();
       clearTimeout(overall);
       clearTimeout(next);
       for (const close of active) close();
@@ -91,6 +98,23 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
       const remaining = deadline - performance.now();
       if (remaining <= 0) finish(null);
       else overall = setTimeout(checkDeadline, Math.min(remaining, 0x7fffffff));
+    }
+
+    function armCutover() {
+      if (cutover !== undefined || finished || concurrentAllowed || !active.size) return;
+      const remainingTargets = STUN_TARGETS.length - targetIndex;
+      const remainingBudget = deadline - performance.now();
+      if (remainingTargets <= 0 || remainingBudget <= 0) return;
+      const delay = Math.min(stagger, remainingBudget / (remainingTargets + 1));
+      cutover = setTimeout(cutoverActive, Math.max(0, delay));
+    }
+
+    function cutoverActive() {
+      cutover = undefined;
+      if (finished || concurrentAllowed || !active.size) return;
+      if (targetIndex >= STUN_TARGETS.length) return;
+      for (const close of [...active]) close();
+      scheduleNext(0);
     }
 
     function scheduleNext(delay: number) {
@@ -115,6 +139,7 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
         active.delete(close);
         tcp.destroy();
         udp?.close();
+        if (!active.size) clearCutover();
       }
 
       function targetFailed() {
@@ -131,6 +156,7 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
           // A proxy may limit concurrent connections. Continue one at a time.
           concurrentAllowed = false;
           clearTimeout(next);
+          armCutover();
         } else if (!hasAssociated || targetIndex === STUN_TARGETS.length) {
           finish(null);
         } else if (!concurrentAllowed) {
@@ -142,7 +168,7 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
       tcp.on("error", controlFailed);
       tcp.on("close", controlFailed);
       tcp.on("end", controlFailed);
-      tcp.once("connect", () => tcp.write(Buffer.from([5, 1, method])));
+      tcp.once("connect", () => tcp.write(greeting));
       tcp.on("readable", () => {
         while (active.has(close)) {
           if (stage === "udp") {
@@ -155,9 +181,16 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
           if (reply.length !== size) return controlFailed();
 
           if (stage === "greeting") {
-            if (reply[0] !== 5 || reply[1] !== method) return finish(null);
-            stage = method === 2 ? "auth" : "associate";
-            tcp.write(method === 2 ? auth : ASSOCIATE_REQUEST);
+            if (reply[0] !== 5) return finish(null);
+            if (reply[1] === 0) {
+              stage = "associate";
+              tcp.write(ASSOCIATE_REQUEST);
+            } else if (reply[1] === 2 && user.length) {
+              stage = "auth";
+              tcp.write(auth);
+            } else {
+              return finish(null);
+            }
           } else if (stage === "auth") {
             if (reply[0] !== 1 || reply[1] !== 0) return finish(null);
             stage = "associate";
@@ -207,6 +240,7 @@ export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number
         }
       }
 
+      if (!concurrentAllowed) armCutover();
       // The next target uses a separate association; earlier ones keep listening.
       scheduleNext(stagger);
       try {

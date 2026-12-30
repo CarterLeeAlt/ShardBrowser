@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{watch, SemaphorePermit};
@@ -823,7 +823,32 @@ pub async fn probe(entry: &ProxyEntry) -> Result<u128> {
         .context(PROXY_TEST_TIMEOUT_ERROR)?
 }
 
-async fn socks5_handshake(stream: &mut tokio::net::TcpStream, entry: &ProxyEntry) -> Result<()> {
+#[derive(Debug)]
+enum Socks5HandshakeError {
+    Protocol(anyhow::Error),
+    Transport(anyhow::Error),
+}
+
+impl std::fmt::Display for Socks5HandshakeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Protocol(error) | Self::Transport(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for Socks5HandshakeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Protocol(error) | Self::Transport(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+async fn socks5_handshake(
+    stream: &mut tokio::net::TcpStream,
+    entry: &ProxyEntry,
+) -> Result<(), Socks5HandshakeError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // RFC 1928 §3: offer only the configured method.
@@ -832,20 +857,50 @@ async fn socks5_handshake(stream: &mut tokio::net::TcpStream, entry: &ProxyEntry
     } else {
         0x02
     };
-    stream.write_all(&[0x05, 0x01, method]).await?;
+    stream
+        .write_all(&[0x05, 0x01, method])
+        .await
+        .map_err(|error| Socks5HandshakeError::Transport(error.into()))?;
     let mut response = [0u8; 2];
-    stream.read_exact(&mut response).await?;
-    anyhow::ensure!(response[0] == 0x05, "not SOCKS5");
-    anyhow::ensure!(response[1] != 0xFF, "no acceptable auth method");
+    stream
+        .read_exact(&mut response)
+        .await
+        .map_err(|error| Socks5HandshakeError::Transport(error.into()))?;
+    if response[0] != 0x05 {
+        return Err(Socks5HandshakeError::Protocol(anyhow::anyhow!(
+            "not SOCKS5"
+        )));
+    }
+    if response[1] == 0xFF {
+        return Err(Socks5HandshakeError::Protocol(anyhow::anyhow!(
+            "no acceptable auth method"
+        )));
+    }
+    if response[1] != method {
+        return Err(Socks5HandshakeError::Protocol(anyhow::anyhow!(
+            "SOCKS5 authentication method rejected (method={:#x})",
+            response[1]
+        )));
+    }
     if method == 0x02 {
         // RFC 1929 user/pass sub-negotiation.
         let mut request = vec![0x01, entry.username.len() as u8];
         request.extend_from_slice(entry.username.as_bytes());
         request.push(entry.password.len() as u8);
         request.extend_from_slice(entry.password.as_bytes());
-        stream.write_all(&request).await?;
-        stream.read_exact(&mut response).await?;
-        anyhow::ensure!(response[1] == 0x00, "auth failed");
+        stream
+            .write_all(&request)
+            .await
+            .map_err(|error| Socks5HandshakeError::Transport(error.into()))?;
+        stream
+            .read_exact(&mut response)
+            .await
+            .map_err(|error| Socks5HandshakeError::Transport(error.into()))?;
+        if response != [0x01, 0x00] {
+            return Err(Socks5HandshakeError::Protocol(anyhow::anyhow!(
+                "auth failed"
+            )));
+        }
     }
     Ok(())
 }
@@ -1880,11 +1935,20 @@ async fn probe_udp_until(entry: &ProxyEntry, deadline: tokio::time::Instant) -> 
 
 #[derive(Debug)]
 enum UdpProbeError {
-    Proxy(anyhow::Error),
+    Protocol(anyhow::Error),
+    Transport(anyhow::Error),
     Target {
         error: anyhow::Error,
         unexpected_payload: bool,
     },
+}
+
+fn serial_cutover_delay(
+    stagger: std::time::Duration,
+    remaining_budget: std::time::Duration,
+    remaining_targets: usize,
+) -> std::time::Duration {
+    stagger.min(remaining_budget / (remaining_targets as u32 + 1))
 }
 
 async fn probe_udp_with_targets_until(
@@ -1905,47 +1969,145 @@ async fn probe_udp_with_targets_until(
     let mut tasks = tokio::task::JoinSet::new();
     let mut last_error = None;
     let mut unexpected = None;
+    let mut concurrent_allowed = true;
+    let mut has_associated = false;
+    let mut cutover: Option<Instant> = None;
 
     // Some relays pin an association to its first destination. Stagger new
     // associations without cutting short the receive window of earlier ones.
     loop {
         let now = Instant::now();
-        if now >= next_start && now < overall_deadline {
-            if let Some(&target) = targets.next() {
-                let entry = entry.clone();
-                tasks.spawn(async move {
-                    probe_udp_single_target(&entry, target, overall_deadline).await
-                });
-                next_start = now + stagger_interval;
+        if let Some(at) = cutover {
+            if now >= at {
+                cutover = None;
+                if !concurrent_allowed && !tasks.is_empty() && !targets.as_slice().is_empty() {
+                    tasks.abort_all();
+                    while let Some(joined) = tasks.join_next().await {
+                        match joined {
+                            Ok(Ok(())) => return Ok(started.elapsed().as_millis()),
+                            Ok(Err(UdpProbeError::Protocol(error)))
+                                if Instant::now() >= overall_deadline =>
+                            {
+                                last_error = Some(error);
+                            }
+                            Ok(Err(UdpProbeError::Protocol(error))) => return Err(error),
+                            Ok(Err(UdpProbeError::Transport(error))) => {
+                                last_error = Some(error);
+                            }
+                            Ok(Err(UdpProbeError::Target {
+                                error,
+                                unexpected_payload,
+                            })) => {
+                                has_associated = true;
+                                if unexpected_payload {
+                                    unexpected = Some(error);
+                                } else {
+                                    last_error = Some(error);
+                                }
+                            }
+                            Err(error) if error.is_cancelled() => {}
+                            Err(error) => {
+                                return Err(
+                                    anyhow::Error::new(error).context("UDP probe task failed")
+                                )
+                            }
+                        }
+                    }
+                    next_start = Instant::now();
+                }
             }
         }
+        let now = Instant::now();
+        let can_start = (concurrent_allowed || tasks.is_empty())
+            && !targets.as_slice().is_empty()
+            && now.max(next_start) < overall_deadline;
+        if can_start && now >= next_start {
+            if tasks.is_empty() {
+                cutover = None;
+            }
+            let target = *targets.next().expect("pending STUN target");
+            let entry = entry.clone();
+            tasks.spawn(
+                async move { probe_udp_single_target(&entry, target, overall_deadline).await },
+            );
+            next_start = now + stagger_interval;
+            if !concurrent_allowed && cutover.is_none() && !targets.as_slice().is_empty() {
+                let remaining_budget = overall_deadline.saturating_duration_since(now);
+                cutover = Some(
+                    now + serial_cutover_delay(
+                        stagger_interval,
+                        remaining_budget,
+                        targets.as_slice().len(),
+                    ),
+                );
+            }
+            continue;
+        }
         if tasks.is_empty() {
+            if can_start {
+                sleep_until(next_start.min(overall_deadline)).await;
+                continue;
+            }
             break;
         }
         // Each task enforces the same deadline. Let them report any invalid
         // datagrams at expiry instead of racing them with an outer timeout.
-        let can_start = !targets.as_slice().is_empty() && next_start.max(now) < overall_deadline;
+        let cutover_deadline = cutover.unwrap_or(overall_deadline);
         let result = tokio::select! {
             biased;
-            result = tasks.join_next() => result.expect("active UDP probe")?,
+            result = tasks.join_next() => result,
             _ = sleep_until(next_start), if can_start => continue,
+            _ = sleep_until(cutover_deadline), if cutover.is_some() => continue,
+        };
+        let Some(result) = result else {
+            continue;
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(error) if error.is_cancelled() => continue,
+            Err(error) => return Err(anyhow::Error::new(error).context("UDP probe task failed")),
         };
         match result {
             Ok(()) => {
                 tasks.abort_all();
                 return Ok(started.elapsed().as_millis());
             }
-            Err(UdpProbeError::Proxy(error)) if Instant::now() >= overall_deadline => {
+            Err(UdpProbeError::Protocol(error)) if Instant::now() >= overall_deadline => {
                 last_error = Some(error);
             }
-            Err(UdpProbeError::Proxy(error)) => {
+            Err(UdpProbeError::Protocol(error)) => {
                 tasks.abort_all();
                 return Err(error);
+            }
+            Err(UdpProbeError::Transport(error)) => {
+                if tasks.is_empty() && !has_associated {
+                    return Err(error);
+                }
+                if !tasks.is_empty() {
+                    // A proxy may limit concurrent connections. Keep active
+                    // sessions and continue with one connection at a time.
+                    concurrent_allowed = false;
+                    if cutover.is_none() && !targets.as_slice().is_empty() {
+                        let now = Instant::now();
+                        let remaining_budget = overall_deadline.saturating_duration_since(now);
+                        cutover = Some(
+                            now + serial_cutover_delay(
+                                stagger_interval,
+                                remaining_budget,
+                                targets.as_slice().len(),
+                            ),
+                        );
+                    }
+                } else if !concurrent_allowed {
+                    next_start = Instant::now();
+                }
+                last_error = Some(error);
             }
             Err(UdpProbeError::Target {
                 error,
                 unexpected_payload,
             }) => {
+                has_associated = true;
                 if unexpected_payload {
                     unexpected = Some(error);
                 } else {
@@ -1954,46 +2116,89 @@ async fn probe_udp_with_targets_until(
                 next_start = Instant::now();
             }
         }
+        if tasks.is_empty() {
+            cutover = None;
+        }
     }
     Err(unexpected
         .or(last_error)
         .unwrap_or_else(|| anyhow::anyhow!(PROXY_TEST_TIMEOUT_ERROR)))
 }
 
-async fn open_udp_association(entry: &ProxyEntry) -> Result<(tokio::net::TcpStream, SocketAddr)> {
+async fn open_udp_association(
+    entry: &ProxyEntry,
+) -> Result<(tokio::net::TcpStream, SocketAddr), UdpProbeError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let transport = |error: std::io::Error| UdpProbeError::Transport(error.into());
     let mut tcp = tokio::net::TcpStream::connect(endpoint_name(&entry.host, entry.port))
         .await
-        .context("connect failed")?;
-    socks5_handshake(&mut tcp, entry).await?;
+        .context("connect failed")
+        .map_err(UdpProbeError::Transport)?;
+    socks5_handshake(&mut tcp, entry)
+        .await
+        .map_err(|error| match error {
+            Socks5HandshakeError::Protocol(error) => UdpProbeError::Protocol(error),
+            Socks5HandshakeError::Transport(error) => UdpProbeError::Transport(error),
+        })?;
     // UDP_ASSOCIATE: cmd=0x03, ATYP=IPv4, addr=0.0.0.0, port=0
     tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await?;
+        .await
+        .map_err(transport)?;
     let mut hdr = [0u8; 4];
-    tcp.read_exact(&mut hdr).await?;
-    anyhow::ensure!(hdr[0] == 0x05, "not SOCKS5");
-    if hdr[1] != 0x00 {
-        anyhow::bail!("UDP_ASSOCIATE refused (rep={:#x})", hdr[1]);
+    tcp.read_exact(&mut hdr).await.map_err(transport)?;
+    if hdr[0] != 0x05 {
+        return Err(UdpProbeError::Protocol(anyhow::anyhow!("not SOCKS5")));
     }
-    let mut ip = match hdr[3] {
+    if hdr[2] != 0x00 {
+        return Err(UdpProbeError::Protocol(anyhow::anyhow!(
+            "invalid SOCKS5 UDP_ASSOCIATE reply"
+        )));
+    }
+    if hdr[1] != 0x00 {
+        return Err(UdpProbeError::Protocol(anyhow::anyhow!(
+            "UDP_ASSOCIATE refused (rep={:#x})",
+            hdr[1]
+        )));
+    }
+    let ip = match hdr[3] {
         0x01 => {
             let mut ip = [0u8; 4];
-            tcp.read_exact(&mut ip).await?;
-            std::net::IpAddr::from(ip)
+            tcp.read_exact(&mut ip).await.map_err(transport)?;
+            IpAddr::from(ip)
         }
         0x04 => {
             let mut ip = [0u8; 16];
-            tcp.read_exact(&mut ip).await?;
-            std::net::IpAddr::from(ip)
+            tcp.read_exact(&mut ip).await.map_err(transport)?;
+            IpAddr::from(ip)
         }
-        _ => anyhow::bail!("unsupported ATYP in UDP reply"),
+        _ => {
+            return Err(UdpProbeError::Protocol(anyhow::anyhow!(
+                "unsupported ATYP in UDP reply"
+            )))
+        }
     };
-    if ip.is_unspecified() {
-        ip = tcp.peer_addr()?.ip();
+    let port = tcp.read_u16().await.map_err(transport)?;
+    let relay =
+        resolve_udp_relay(SocketAddr::new(ip, port), || tcp.peer_addr()).map_err(transport)?;
+    Ok((tcp, relay))
+}
+
+fn resolve_udp_relay(
+    mut relay: SocketAddr,
+    tcp_peer: impl FnOnce() -> std::io::Result<SocketAddr>,
+) -> std::io::Result<SocketAddr> {
+    let port = relay.port();
+    if relay.ip().is_unspecified() {
+        relay = tcp_peer()?;
+        relay.set_port(port);
     }
-    let port = tcp.read_u16().await?;
-    Ok((tcp, SocketAddr::new(ip, port)))
+    if let IpAddr::V6(ipv6) = relay.ip() {
+        if let Some(ipv4) = ipv6.to_ipv4_mapped() {
+            relay = SocketAddr::new(ipv4.into(), port);
+        }
+    }
+    Ok(relay)
 }
 
 async fn probe_udp_single_target(
@@ -2004,11 +2209,14 @@ async fn probe_udp_single_target(
     use tokio::time::timeout_at;
 
     // RFC 1928: keep the TCP control stream alive for the entire exchange.
-    let (_control, relay) = timeout_at(overall_deadline, open_udp_association(entry))
-        .await
-        .context(PROXY_TEST_TIMEOUT_ERROR)
-        .and_then(|result| result)
-        .map_err(UdpProbeError::Proxy)?;
+    let (_control, relay) = match timeout_at(overall_deadline, open_udp_association(entry)).await {
+        Ok(result) => result?,
+        Err(error) => {
+            return Err(UdpProbeError::Transport(
+                anyhow::Error::new(error).context(PROXY_TEST_TIMEOUT_ERROR),
+            ))
+        }
+    };
     let mut unexpected_payload = false;
     let exchange = async {
         let local = if relay.is_ipv6() {
@@ -3323,7 +3531,7 @@ mod snapshot_tests {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::time::{timeout, Duration, Instant};
@@ -3690,10 +3898,117 @@ mod launch_tests {
             let (result, ()) = timeout(PROXY_TEST_TIMEOUT, async { tokio::join!(probe, server) })
                 .await
                 .unwrap();
-            let Err(UdpProbeError::Proxy(error)) = result else {
-                panic!("expected a proxy error: {result:?}");
+            let Err(UdpProbeError::Protocol(error)) = result else {
+                panic!("expected a protocol rejection: {result:?}");
             };
             assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_stops_on_invalid_method_auth_version_or_reserved_byte() {
+        for (method, greeting, auth_reply, associate_reply, expected) in [
+            (
+                0,
+                [5, 2],
+                None,
+                None,
+                "SOCKS5 authentication method rejected (method=0x2)",
+            ),
+            (2, [5, 2], Some([2, 0]), None, "auth failed"),
+            (
+                0,
+                [5, 0],
+                None,
+                Some([5, 0, 1, 1]),
+                "invalid SOCKS5 UDP_ASSOCIATE reply",
+            ),
+        ] {
+            let (mut entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+            if method == 2 {
+                entry.username = "a".into();
+                entry.password = "b".into();
+            }
+            let targets = &STUN_TARGETS[..3];
+            let server = async {
+                let mut first = accept_greeting(&listener, method).await;
+                first.write_all(&[5, method]).await.unwrap();
+                if method == 2 {
+                    let mut auth = [0; 5];
+                    first.read_exact(&mut auth).await.unwrap();
+                    assert_eq!(auth, [1, 1, b'a', 1, b'b']);
+                    first.write_all(&[1, 0]).await.unwrap();
+                }
+                read_associate_request(&mut first).await;
+                let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let mut ok_reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+                ok_reply.extend_from_slice(&udp.local_addr().unwrap().port().to_be_bytes());
+                first.write_all(&ok_reply).await.unwrap();
+                let mut buf = [0u8; 512];
+                let (size, _) = udp.recv_from(&mut buf).await.unwrap();
+                assert_socks5_udp_stun_request(&buf[..size], targets[0].0, targets[0].1);
+
+                let mut second = accept_greeting(&listener, method).await;
+                second.write_all(&greeting).await.unwrap();
+                if let Some(reply) = auth_reply {
+                    let mut auth = [0; 5];
+                    second.read_exact(&mut auth).await.unwrap();
+                    assert_eq!(auth, [1, 1, b'a', 1, b'b']);
+                    second.write_all(&reply).await.unwrap();
+                }
+                if let Some(reply) = associate_reply {
+                    read_associate_request(&mut second).await;
+                    second.write_all(&reply).await.unwrap();
+                }
+                timeout(Duration::from_millis(600), async {
+                    assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+                    assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
+                })
+                .await
+                .expect("protocol rejection must close both active associations");
+                assert!(timeout(Duration::from_millis(120), listener.accept())
+                    .await
+                    .is_err());
+            };
+            let started = Instant::now();
+            let error = run_mock_probe(
+                probe_udp_with_targets_until(
+                    &entry,
+                    targets,
+                    Duration::from_millis(80),
+                    Instant::now() + Duration::from_secs(2),
+                ),
+                server,
+            )
+            .await
+            .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_preserves_io_error_for_truncated_association_replies() {
+        for (reply, expected) in [
+            (&[5, 0, 0][..], "early eof"),
+            (&[5, 0, 0, 1, 127], "early eof"),
+            (&[5, 0, 0, 4, 0], "early eof"),
+            (&[5, 0, 0, 1, 127, 0, 0, 1, 0], "unexpected end of file"),
+        ] {
+            let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+            let server = async {
+                let mut stream = accept_greeting(&listener, 0).await;
+                stream.write_all(&[5, 0]).await.unwrap();
+                read_associate_request(&mut stream).await;
+                stream.write_all(reply).await.unwrap();
+                stream.shutdown().await.unwrap();
+            };
+            let error = run_mock_probe(probe_udp(&entry), server).await.unwrap_err();
+            assert_eq!(error.to_string(), expected, "reply: {reply:?}");
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
         }
     }
 
@@ -3724,5 +4039,150 @@ mod launch_tests {
                 .to_string(),
             PROXY_TEST_TIMEOUT_ERROR
         );
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_keeps_first_association_when_second_connection_drops() {
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let targets = [
+            ("first.invalid", 19302),
+            ("second.invalid", 19302),
+            ("third.invalid", 3478),
+        ];
+        let stagger = Duration::from_millis(300);
+        let budget = Duration::from_millis(1800);
+        let server = async {
+            let first =
+                PinnedRelay::accept(&listener, Ipv4Addr::UNSPECIFIED.into(), targets[0]).await;
+            let second = accept_greeting(&listener, 0).await;
+            drop(second);
+            assert!(
+                timeout(Duration::from_millis(150), listener.accept())
+                    .await
+                    .is_err(),
+                "opened a third connection after the transport failure"
+            );
+            first.expect_open("first");
+            first
+                .send(&build_mock_stun_reply(&first.txid, true, &[]))
+                .await;
+            first.expect_close().await;
+        };
+        let elapsed = run_mock_probe(
+            probe_udp_with_targets_until(&entry, &targets, stagger, Instant::now() + budget),
+            server,
+        )
+        .await
+        .unwrap();
+        assert!(elapsed >= stagger.as_millis());
+        assert!(elapsed < budget.as_millis());
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_cuts_over_silent_session_under_serial_limit() {
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let targets = [
+            ("first.invalid", 19302),
+            ("second.invalid", 19302),
+            ("third.invalid", 3478),
+        ];
+        let stagger = Duration::from_millis(200);
+        let budget = Duration::from_millis(1200);
+        let server = async {
+            let first =
+                PinnedRelay::accept(&listener, Ipv4Addr::UNSPECIFIED.into(), targets[0]).await;
+            let first_peer = first.peer;
+            let second = accept_greeting(&listener, 0).await;
+            drop(second);
+            timeout(Duration::from_millis(600), first.expect_close())
+                .await
+                .expect("silent session must be cut over before the deadline");
+            UdpSocket::bind(first_peer)
+                .await
+                .expect("probe released the first UDP port");
+            let third =
+                PinnedRelay::accept(&listener, Ipv4Addr::LOCALHOST.into(), targets[2]).await;
+            third
+                .send(&build_mock_stun_reply(&third.txid, true, &[]))
+                .await;
+            third.expect_close().await;
+        };
+        let elapsed = run_mock_probe(
+            probe_udp_with_targets_until(&entry, &targets, stagger, Instant::now() + budget),
+            server,
+        )
+        .await
+        .unwrap();
+        assert!(elapsed >= stagger.as_millis());
+        assert!(elapsed < budget.as_millis());
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_refusal_short_circuits_active_sessions() {
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let targets = [
+            ("first.invalid", 19302),
+            ("second.invalid", 19302),
+            ("third.invalid", 3478),
+        ];
+        let stagger = Duration::from_millis(150);
+        let budget = Duration::from_secs(3);
+        let server = async {
+            let first =
+                PinnedRelay::accept(&listener, Ipv4Addr::LOCALHOST.into(), targets[0]).await;
+            let mut second = accept_greeting(&listener, 0).await;
+            second.write_all(&[5, 0]).await.unwrap();
+            read_associate_request(&mut second).await;
+            second.write_all(&[5, 7, 0, 1]).await.unwrap();
+            timeout(Duration::from_millis(600), first.expect_close())
+                .await
+                .expect("protocol refusal must close the first association");
+            assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
+            assert!(timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err());
+        };
+        let started = Instant::now();
+        let error = run_mock_probe(
+            probe_udp_with_targets_until(&entry, &targets, stagger, Instant::now() + budget),
+            server,
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(error.to_string(), "UDP_ASSOCIATE refused (rep=0x7)");
+    }
+
+    #[test]
+    fn socks5_udp_resolves_mapped_relay_addresses_to_ipv4() {
+        let port = 3478;
+        let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let expected = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+        let explicit = resolve_udp_relay(SocketAddr::new(mapped, port), || {
+            panic!("explicit relay must not use the TCP peer")
+        })
+        .unwrap();
+        assert_eq!(explicit, expected);
+
+        let peer = SocketAddr::new(mapped, 1080);
+        for unspecified in [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()] {
+            let relay = resolve_udp_relay(SocketAddr::new(unspecified, port), || Ok(peer)).unwrap();
+            assert_eq!(relay, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_probe_unwraps_explicit_ipv4_mapped_ipv6_relay() {
+        let (entry, listener) = mock_socks5_proxy("127.0.0.1").await;
+        let server = async {
+            let advertised = Ipv4Addr::LOCALHOST.to_ipv6_mapped().into();
+            let relay = PinnedRelay::accept(&listener, advertised, STUN_TARGETS[0]).await;
+            assert!(relay.peer.is_ipv4());
+            relay
+                .send(&build_mock_stun_reply(&relay.txid, true, &[]))
+                .await;
+            relay.expect_close().await;
+        };
+        run_mock_probe(probe_udp(&entry), server).await.unwrap();
     }
 }

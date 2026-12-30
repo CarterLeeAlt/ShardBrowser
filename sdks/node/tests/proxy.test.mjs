@@ -63,14 +63,18 @@ async function mockProxy(t, { host = "127.0.0.1", userInfo = "" } = {}) {
 
   async function accept(index, method = 0) {
     const connection = await waitForConnection(index);
-    assert.deepEqual(await read(connection.tcp, 3), Buffer.from([5, 1, method]));
+    const greeting = method === 2
+      ? Buffer.from([5, 2, 0, 2])
+      : Buffer.from([5, 1, 0]);
+    assert.deepEqual(await read(connection.tcp, greeting.length), greeting);
     return connection;
   }
 
-  async function associate(index, { unspecified = false, auth = false, advertised } = {}) {
+  async function associate(index, { unspecified = false, auth = false, advertised, selected } = {}) {
     const { tcp, closed } = await accept(index, auth ? 2 : 0);
-    tcp.write(Buffer.from([5, auth ? 2 : 0]));
-    if (auth) {
+    const chosen = selected ?? (auth ? 2 : 0);
+    tcp.write(Buffer.from([5, chosen]));
+    if (auth && chosen === 2) {
       assert.deepEqual(await read(tcp, 11), Buffer.from("\x01\x04user\x04pass"));
       tcp.write(Buffer.from([1, 0]));
     }
@@ -174,8 +178,8 @@ for (const replyFromFirst of [true, false]) {
     second.tcp.destroy();
     await second.closed;
 
-    // Wait past the next stagger to detect new connections or loss of the first control.
-    await delay(350);
+    // Wait inside the serial cutover window to detect new connections or loss of the first control.
+    await delay(120);
     first.assertOpen();
     assert.equal(mock.connections.length, 2);
     let winner = first;
@@ -190,6 +194,50 @@ for (const replyFromFirst of [true, false]) {
     if (!replyFromFirst) await assertUdpClosed(winner.peer);
   });
 }
+
+test("serial fallback cuts over a silent first association and succeeds on the third target", OPTIONS, async (t) => {
+  const mock = await mockProxy(t);
+  const started = performance.now();
+  const probe = probeUdp(mock.proxy, 900);
+  const first = await mock.associate(0);
+  first.assertOpen();
+  const second = await mock.waitForConnection(1);
+  second.tcp.destroy();
+  await second.closed;
+  await first.closed;
+  assert.ok(performance.now() - started < 900, "first association must be cut over before the deadline");
+  await assertUdpClosed(first.peer);
+  const third = await mock.associate(2);
+  await third.send(stunReply(third.txid));
+  assert.notEqual(await probe, null);
+  await Promise.all([third.closed]);
+  await assertUdpClosed(third.peer);
+  assert.equal(mock.connections.length, 3);
+});
+
+test("credentials permit a no-auth SOCKS5 server choice and skip RFC 1929", OPTIONS, async (t) => {
+  const mock = await mockProxy(t, { userInfo: "user:pass@" });
+  const probe = probeUdp(mock.proxy, 1200);
+  const relay = await mock.associate(0, { auth: true, selected: 0 });
+  await relay.send(stunReply(relay.txid));
+  assert.notEqual(await probe, null);
+  await relay.closed;
+  assert.equal(mock.connections.length, 1);
+});
+
+test("credentials treat an unsupported SOCKS5 method as a protocol refusal", OPTIONS, async (t) => {
+  const mock = await mockProxy(t, { userInfo: "user:pass@" });
+  const started = performance.now();
+  const probe = probeUdp(mock.proxy, 1200);
+  const first = await mock.accept(0, 2);
+  first.tcp.write(Buffer.from([5, 0xff]));
+  first.tcp.resume();
+  assert.equal(await probe, null);
+  assert.ok(performance.now() - started < 500);
+  await first.closed;
+  await delay(30);
+  assert.equal(mock.connections.length, 1);
+});
 
 test("dropping the first control before the greeting reply stops the probe", OPTIONS, async (t) => {
   const mock = await mockProxy(t);
