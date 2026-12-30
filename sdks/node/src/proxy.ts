@@ -1,19 +1,18 @@
 // Proxy URL parsing + SOCKS5 UDP_ASSOCIATE probe. Mirrors the launcher's
 // pre-launch UDP check that gates whether to enable QUIC and which
 // WebRTC policy to apply.
-import { createConnection, type Socket } from "node:net";
-import { createSocket } from "node:dgram";
+import { isIP, Socket } from "node:net";
+import { createSocket, type Socket as DatagramSocket } from "node:dgram";
 import { randomBytes } from "node:crypto";
 
-// Cloudflare anycast + Google + Nextcloud — IP literals so the relay
-// doesn't have to resolve a hostname.  We try them in order and take
-// the first STUN Binding Success Response that comes back.
 const STUN_TARGETS: ReadonlyArray<readonly [string, number]> = [
-  ["162.159.207.55", 3478],   // stun.cloudflare.com
-  ["74.125.250.129", 19302],  // one of stun.l.google.com
-  ["18.197.99.114",  3478],   // stun.nextcloud.com
+  ["stun.l.google.com", 19302],
+  ["stun1.l.google.com", 19302],
+  ["stun.cloudflare.com", 3478],
 ];
 const STUN_MAGIC = Buffer.from([0x21, 0x12, 0xa4, 0x42]);
+const ASSOCIATE_REQUEST = Buffer.from([5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+const IPV4_MAPPED_PREFIX = Buffer.from("00000000000000000000ffff", "hex");
 
 export interface ParsedProxy {
   scheme: "socks5" | "http" | "https";
@@ -57,135 +56,212 @@ export function proxyToArg(p: ParsedProxy): string {
   return `${p.scheme}://${hostPort}`;
 }
 
-/** Return UDP RTT (ms) through the SOCKS5 relay, or null if unavailable. */
+/** Return total SOCKS5 UDP probe time (ms), or null if unavailable. */
 export async function probeUdp(p: ParsedProxy, timeoutMs = 6000): Promise<number | null> {
-  if (p.scheme !== "socks5") return null;
-  const started = Date.now();
+  const started = performance.now();
+  if (p.scheme !== "socks5" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
+  const user = Buffer.from(p.username ?? "");
+  const password = Buffer.from(p.password ?? "");
+  if (user.length > 255 || password.length > 255 || (!user.length && password.length)) return null;
+  const method = user.length ? 2 : 0;
+  const auth = Buffer.concat([Buffer.from([1, user.length]), user, Buffer.from([password.length]), password]);
+  const host = p.host.replace(/^\[(.*)\]$/, "$1");
+  const stagger = Math.min(1500, timeoutMs / STUN_TARGETS.length);
+  const deadline = started + timeoutMs;
 
-  return await new Promise<number | null>((resolve) => {
-    let tcp: Socket | null = null;
+  return new Promise<number | null>((resolve) => {
+    const active = new Set<() => void>();
+    let overall: NodeJS.Timeout;
+    let next: NodeJS.Timeout | undefined;
+    let targetIndex = 0;
+    let concurrentAllowed = true;
+    let hasAssociated = false;
     let finished = false;
-    const done = (val: number | null) => {
+
+    function finish(result: number | null) {
       if (finished) return;
       finished = true;
-      try { tcp?.destroy(); } catch { /* ignore */ }
-      resolve(val);
-    };
-    const overall = setTimeout(() => done(null), timeoutMs);
+      clearTimeout(overall);
+      clearTimeout(next);
+      for (const close of active) close();
+      resolve(result);
+    }
 
-    tcp = createConnection({ host: p.host, port: p.port }, () => {
-      // Greet: ver=5, nmethods=2, methods=[0x00 no-auth, 0x02 user/pass]
-      tcp!.write(Buffer.from([0x05, 0x02, 0x00, 0x02]));
-    });
-    tcp.setTimeout(timeoutMs);
-    tcp.on("timeout",  () => done(null));
-    tcp.on("error",    () => done(null));
+    function checkDeadline() {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) finish(null);
+      else overall = setTimeout(checkDeadline, Math.min(remaining, 0x7fffffff));
+    }
 
-    let state: "greet" | "auth" | "assoc" = "greet";
-    let buf = Buffer.alloc(0);
+    function scheduleNext(delay: number) {
+      clearTimeout(next);
+      if (!finished && (concurrentAllowed || !active.size) && targetIndex < STUN_TARGETS.length) {
+        next = setTimeout(startNext, delay);
+      } else if (!active.size) {
+        finish(null);
+      }
+    }
 
-    tcp.on("data", async (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+    function startNext() {
+      if (finished) return;
+      if (performance.now() >= deadline) return finish(null);
+      const [target, port] = STUN_TARGETS[targetIndex++];
+      const tcp = new Socket();
+      let udp: DatagramSocket | undefined;
+      let stage: "greeting" | "auth" | "associate" | "relay" | "udp" = "greeting";
+      let relayLength = 0;
 
-      if (state === "greet" && buf.length >= 2) {
-        const method = buf[1];
-        buf = buf.subarray(2);
-        if (method === 0x02) {
-          if (!p.username || !p.password) return done(null);
-          const u = Buffer.from(p.username);
-          const pw = Buffer.from(p.password);
-          tcp!.write(Buffer.concat([
-            Buffer.from([0x01, u.length]), u,
-            Buffer.from([pw.length]), pw,
-          ]));
-          state = "auth";
-        } else if (method === 0x00) {
-          tcp!.write(Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
-          state = "assoc";
-        } else { return done(null); }
+      function close() {
+        active.delete(close);
+        tcp.destroy();
+        udp?.close();
       }
 
-      if (state === "auth" && buf.length >= 2) {
-        if (buf[1] !== 0x00) return done(null);
-        buf = buf.subarray(2);
-        tcp!.write(Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
-        state = "assoc";
+      function targetFailed() {
+        if (!active.has(close)) return;
+        close();
+        scheduleNext(0);
       }
 
-      if (state === "assoc" && buf.length >= 10) {
-        if (buf[1] !== 0x00) return done(null);
-        const atyp = buf[3];
-        let relayHost: string;
-        let relayPort: number;
-        if (atyp === 0x01) {
-          relayHost = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
-          relayPort = buf.readUInt16BE(8);
-        } else if (atyp === 0x04 && buf.length >= 22) {
-          relayHost = Array.from(buf.subarray(4, 20))
-            .map((b) => b.toString(16).padStart(2, "0"))
-            .reduce((acc, h, i) => acc + (i > 0 && i % 2 === 0 ? ":" : "") + h, "");
-          relayPort = buf.readUInt16BE(20);
-        } else { return done(null); }
-        if (relayHost === "0.0.0.0" || relayHost === "::") relayHost = p.host;
+      function controlFailed() {
+        if (!active.has(close)) return;
+        if (stage === "udp") return targetFailed();
+        close();
+        if (active.size) {
+          // A proxy may limit concurrent connections. Continue one at a time.
+          concurrentAllowed = false;
+          clearTimeout(next);
+        } else if (!hasAssociated || targetIndex === STUN_TARGETS.length) {
+          finish(null);
+        } else if (!concurrentAllowed) {
+          scheduleNext(0);
+        }
+      }
 
-        // Send a wrapped STUN Binding Request (RFC 5389) through the relay
-        // to a public STUN server. Same UDP shape WebRTC actually uses.
-        const udp = createSocket("udp4");
-        let stunIdx = 0;
-        let currentTxn: Buffer = Buffer.alloc(0);
-        const udpTimer = setTimeout(() => { try { udp.close(); } catch {} done(null); }, timeoutMs);
-
-        const sendNextStun = () => {
-          if (stunIdx >= STUN_TARGETS.length) {
-            clearTimeout(udpTimer);
-            try { udp.close(); } catch {}
-            done(null);
+      active.add(close);
+      tcp.on("error", controlFailed);
+      tcp.on("close", controlFailed);
+      tcp.on("end", controlFailed);
+      tcp.once("connect", () => tcp.write(Buffer.from([5, 1, method])));
+      tcp.on("readable", () => {
+        while (active.has(close)) {
+          if (stage === "udp") {
+            if (tcp.readableLength) targetFailed();
             return;
           }
-          const [stunIp, stunPort] = STUN_TARGETS[stunIdx++];
-          currentTxn = randomBytes(12);
-          const stunReq = Buffer.concat([
-            Buffer.from([0x00, 0x01, 0x00, 0x00]),   // type=Binding Request, length=0
-            STUN_MAGIC,
-            currentTxn,
-          ]);
-          const ipParts = stunIp.split(".").map(Number);
-          const portBuf = Buffer.alloc(2); portBuf.writeUInt16BE(stunPort, 0);
-          const wrap = Buffer.concat([
-            Buffer.from([0x00, 0x00, 0x00, 0x01, ...ipParts]),  // RSV(2) FRAG(1) ATYP=IPv4
-            portBuf,
-            stunReq,
-          ]);
-          udp.send(wrap, relayPort, relayHost, (err) => {
-            if (err) { clearTimeout(udpTimer); try { udp.close(); } catch {} done(null); }
-          });
-        };
+          const size = stage === "associate" ? 4 : stage === "relay" ? relayLength + 2 : 2;
+          const reply: Buffer | null = tcp.read(size);
+          if (!reply) return;
+          if (reply.length !== size) return controlFailed();
 
-        udp.on("error", () => { clearTimeout(udpTimer); try { udp.close(); } catch {} done(null); });
-        udp.on("message", (msg) => {
-          // SOCKS5 UDP wrapper: RSV(2)=0 FRAG(1)=0 ATYP + addr + port + payload.
-          if (msg.length < 10 || msg[0] !== 0 || msg[1] !== 0 || msg[2] !== 0) {
-            sendNextStun(); return;
-          }
-          const atyp2 = msg[3];
-          const offset = atyp2 === 0x01 ? 10 : atyp2 === 0x04 ? 22 : -1;
-          if (offset < 0 || msg.length < offset + 20) { sendNextStun(); return; }
-          const stunResp = msg.subarray(offset);
-          // Binding Success Response (0x0101) + matching magic + txn.
-          if (stunResp[0] === 0x01 && stunResp[1] === 0x01
-              && stunResp.subarray(4, 8).equals(STUN_MAGIC)
-              && stunResp.subarray(8, 20).equals(currentTxn)) {
-            clearTimeout(udpTimer); clearTimeout(overall);
-            try { udp.close(); } catch {}
-            done(Date.now() - started);
+          if (stage === "greeting") {
+            if (reply[0] !== 5 || reply[1] !== method) return finish(null);
+            stage = method === 2 ? "auth" : "associate";
+            tcp.write(method === 2 ? auth : ASSOCIATE_REQUEST);
+          } else if (stage === "auth") {
+            if (reply[0] !== 1 || reply[1] !== 0) return finish(null);
+            stage = "associate";
+            tcp.write(ASSOCIATE_REQUEST);
+          } else if (stage === "associate") {
+            if (reply[0] !== 5 || reply[1] !== 0 || reply[2] !== 0) return finish(null);
+            relayLength = reply[3] === 1 ? 4 : reply[3] === 4 ? 16 : 0;
+            if (!relayLength) return finish(null);
+            stage = "relay";
           } else {
-            sendNextStun();
+            hasAssociated = true;
+            stage = "udp";
+            startExchange(reply);
           }
-        });
-        sendNextStun();
-      }
-    });
+        }
+      });
 
-    tcp.on("close", () => done(null));
-  }).finally(() => { /* TCP socket cleaned up in done() */ });
+      function startExchange(reply: Buffer) {
+        const address = reply.subarray(0, relayLength);
+        const relayPort = reply.readUInt16BE(relayLength);
+        const relayHost = relayAddress(address, tcp.remoteAddress);
+        const domain = Buffer.from(target);
+        if (!relayHost || !relayPort || !domain.length || domain.length > 255 || !port) return targetFailed();
+        if (performance.now() >= deadline) return finish(null);
+
+        const txid = randomBytes(12);
+        const request = Buffer.concat([
+          Buffer.from([0, 0, 0, 3, domain.length]), domain,
+          Buffer.from([port >> 8, port & 0xff, 0, 1, 0, 0]), STUN_MAGIC, txid,
+        ]);
+        const socket = udp = createSocket(isIP(relayHost) === 6 ? "udp6" : "udp4");
+        socket.on("error", targetFailed);
+        socket.on("message", (message) => {
+          if (!active.has(close) || !validStunReply(message, txid)) return;
+          const now = performance.now();
+          finish(now < deadline ? Math.round(now - started) : null);
+        });
+        socket.once("connect", () => {
+          if (!active.has(close)) return;
+          if (performance.now() >= deadline) return finish(null);
+          socket.send(request, (error) => { if (error) targetFailed(); });
+        });
+        try {
+          socket.connect(relayPort, relayHost);
+        } catch {
+          targetFailed();
+        }
+      }
+
+      // The next target uses a separate association; earlier ones keep listening.
+      scheduleNext(stagger);
+      try {
+        tcp.connect({ host, port: p.port });
+      } catch {
+        controlFailed();
+      }
+    }
+
+    checkDeadline();
+    startNext();
+  });
+}
+
+function relayAddress(address: Buffer, peer?: string): string | undefined {
+  if (address.every((byte) => byte === 0)) {
+    if (peer?.startsWith("::ffff:") && isIP(peer.slice(7)) === 4) return peer.slice(7);
+    return peer;
+  }
+  if (address.length === 4) return address.join(".");
+  if (address.subarray(0, 12).equals(IPV4_MAPPED_PREFIX)) return address.subarray(12).join(".");
+  return Array.from({ length: 8 }, (_, index) => address.readUInt16BE(2 * index).toString(16)).join(":");
+}
+
+function validStunReply(packet: Buffer, txid: Buffer): boolean {
+  if (packet.length < 4 || packet[0] !== 0 || packet[1] !== 0 || packet[2] !== 0) return false;
+  let offset: number;
+  switch (packet[3]) {
+    case 1: offset = 10; break;
+    case 4: offset = 22; break;
+    case 3:
+      if (!packet[4]) return false;
+      offset = 7 + packet[4];
+      break;
+    default: return false;
+  }
+  const stun = packet.subarray(offset);
+  if (stun.length < 20 || stun.readUInt16BE(0) !== 0x0101
+      || !stun.subarray(4, 8).equals(STUN_MAGIC) || !stun.subarray(8, 20).equals(txid)) return false;
+  const length = stun.readUInt16BE(2);
+  if (length % 4 !== 0 || stun.length !== 20 + length) return false;
+
+  let mapped = false;
+  for (let start = 20; start < stun.length;) {
+    if (stun.length - start < 4) return false;
+    const kind = stun.readUInt16BE(start);
+    const size = stun.readUInt16BE(start + 2);
+    const value = start + 4;
+    start = value + ((size + 3) & ~3);
+    if (start > stun.length) return false;
+    if (kind === 0x0001 || kind === 0x0020) {
+      const family = stun[value + 1];
+      if (!((family === 1 && size === 8) || (family === 2 && size === 20))) return false;
+      mapped = true;
+    }
+  }
+  return mapped;
 }

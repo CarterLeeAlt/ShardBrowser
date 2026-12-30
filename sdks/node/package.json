@@ -18,6 +18,7 @@
   ],
   "scripts": {
     "build": "tsc",
+    "test": "npm run build && node --test tests/proxy.test.mjs",
     "prepublishOnly": "npm run build"
   },
   "engines": {

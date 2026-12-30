@@ -3,37 +3,35 @@
 The probe mirrors what the launcher does before deciding whether to
 enable QUIC and which WebRTC policy to apply:
 
-  • TCP control: greet (no-auth + user/pass), sub-negotiate auth,
-    send CMD=0x03 (UDP_ASSOCIATE) with BND.ADDR=0.0.0.0:0.
-  • If the server replies REP=0x00 (success), parse the relay
-    endpoint and send a wrapped STUN Binding Request (RFC 5389)
-    to a public STUN server through the relay — this is the same
-    UDP path WebRTC actually uses.
-  • If a STUN Binding Success Response with our txn-id comes back,
-    return RTT in ms.
+Each target gets its own TCP control connection and UDP association.
+Staggered attempts share a deadline, and a validated STUN response from
+any active association returns the probe duration in milliseconds.
 
 Anything short of a full round-trip → return None → caller falls
 back to "no UDP available" (disable QUIC, force tcp_only WebRTC).
 """
 from __future__ import annotations
 
+import ipaddress
+import queue
 import secrets
+import select
 import socket
 import struct
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import quote, unquote, urlparse
 
 
-# Cloudflare's anycast STUN (162.159.207.55:3478, stable IP literal so
-# the relay doesn't need DNS).  Two fallbacks pinned to known IPs.
 _STUN_TARGETS: tuple[tuple[str, int], ...] = (
-    ("162.159.207.55", 3478),     # stun.cloudflare.com
-    ("74.125.250.129", 19302),    # one of stun.l.google.com (Google)
-    ("18.197.99.114", 3478),      # stun.nextcloud.com
+    ("stun.l.google.com", 19302),
+    ("stun1.l.google.com", 19302),
+    ("stun.cloudflare.com", 3478),
 )
 _STUN_MAGIC = b"\x21\x12\xa4\x42"
+_ASSOCIATE_REQUEST = b"\x05\x03\x00\x01" + bytes(6)
 
 
 @dataclass(frozen=True)
@@ -82,87 +80,301 @@ def parse_proxy(url: str) -> ParsedProxy:
 
 
 def probe_udp(proxy: ParsedProxy, timeout: float = 6.0) -> Optional[float]:
-    """Return UDP RTT (ms) through the SOCKS5 relay, or None if unavailable."""
-    if not proxy.is_socks5:
-        return None
+    """Return total SOCKS5 UDP probe time (ms), or None if unavailable."""
     started = time.monotonic()
-    try:
-        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp.settimeout(timeout)
-        tcp.connect((proxy.host, proxy.port))
-
-        # Greet: ver=5, nmethods=2, methods=[0x00 no-auth, 0x02 user/pass]
-        tcp.sendall(bytes([0x05, 0x02, 0x00, 0x02]))
-        g = tcp.recv(2)
-        if len(g) < 2 or g[0] != 0x05:
-            return None
-        if g[1] == 0x02:
-            if not (proxy.username and proxy.password):
-                return None
-            u = proxy.username.encode()
-            p = proxy.password.encode()
-            tcp.sendall(bytes([0x01, len(u)]) + u + bytes([len(p)]) + p)
-            a = tcp.recv(2)
-            if len(a) < 2 or a[1] != 0x00:
-                return None
-        elif g[1] != 0x00:
-            return None
-
-        # UDP_ASSOCIATE: ver=5, cmd=3, rsv=0, atyp=1, BND=0.0.0.0:0
-        tcp.sendall(bytes([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
-        r = tcp.recv(64)
-        if len(r) < 10 or r[1] != 0x00:
-            return None
-
-        atyp = r[3]
-        if atyp == 0x01:
-            relay_ip = ".".join(str(b) for b in r[4:8])
-            relay_port = struct.unpack("!H", r[8:10])[0]
-        elif atyp == 0x04:
-            relay_ip = socket.inet_ntop(socket.AF_INET6, r[4:20])
-            relay_port = struct.unpack("!H", r[20:22])[0]
-        else:
-            return None
-        if relay_ip in ("0.0.0.0", "::"):
-            relay_ip = proxy.host
-
-        # Send a wrapped STUN Binding Request (RFC 5389) through the
-        # relay to a public STUN server.  Same UDP shape WebRTC uses.
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp.settimeout(timeout / max(1, len(_STUN_TARGETS)))
-        try:
-            for stun_ip, stun_port in _STUN_TARGETS:
-                txn = secrets.token_bytes(12)
-                stun_req = b"\x00\x01\x00\x00" + _STUN_MAGIC + txn   # 20-byte header, no attrs
-                wrap = (
-                    b"\x00\x00\x00\x01"                              # RSV(2) FRAG(1) ATYP=IPv4
-                    + socket.inet_aton(stun_ip)
-                    + struct.pack("!H", stun_port)
-                    + stun_req
-                )
-                try:
-                    udp.sendto(wrap, (relay_ip, relay_port))
-                    reply, _ = udp.recvfrom(2048)
-                except socket.timeout:
-                    continue
-                # SOCKS5 UDP wrapper: RSV(2)=0 FRAG(1)=0 ATYP + addr + port.
-                if len(reply) < 10 or reply[:3] != b"\x00\x00\x00":
-                    continue
-                atyp2 = reply[3]
-                offset = 10 if atyp2 == 0x01 else 22 if atyp2 == 0x04 else 0
-                if offset == 0 or len(reply) < offset + 20:
-                    continue
-                stun_resp = reply[offset:]
-                # STUN Binding Success Response (0x0101) + matching magic + txn.
-                if (stun_resp[0:2] == b"\x01\x01"
-                        and stun_resp[4:8] == _STUN_MAGIC
-                        and stun_resp[8:20] == txn):
-                    return (time.monotonic() - started) * 1000.0
-            return None
-        finally:
-            udp.close()
-    except (OSError, socket.timeout):
+    if not proxy.is_socks5 or not 0 < timeout <= threading.TIMEOUT_MAX:
         return None
-    finally:
-        try: tcp.close()
-        except Exception: pass
+    deadline = started + timeout
+    try:
+        user = (proxy.username or "").encode()
+        password = (proxy.password or "").encode()
+    except UnicodeError:
+        return None
+    if len(user) > 255 or len(password) > 255 or (not user and password):
+        return None
+    auth = b""
+    if user:
+        auth = bytes([1, len(user)]) + user + bytes([len(password)]) + password
+    host = proxy.host
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not 0 < proxy.port <= 65535:
+        return None
+
+    try:
+        addresses = _resolve_proxy(host, proxy.port, deadline)
+        if addresses:
+            stagger = min(1.5, timeout / len(_STUN_TARGETS))
+            return _probe_sessions(addresses, auth, started, deadline, stagger)
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
+class _ProbeStopped(Exception):
+    """Another session finished the probe."""
+
+
+class _WaitExpired(Exception):
+    """A socket wait reached its deadline."""
+
+
+class _ProtocolRejected(Exception):
+    """The proxy returned an invalid or rejecting SOCKS5 reply."""
+
+
+def _resolve_proxy(host, port, deadline):
+    try:
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)
+    except socket.gaierror:
+        pass
+
+    # The OS resolver is blocking and cannot be cancelled. It owns no session
+    # sockets and may finish in the background if DNS outlasts the probe.
+    result = queue.Queue()
+
+    def resolve():
+        try:
+            result.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except (OSError, UnicodeError):
+            result.put(None)
+
+    worker = threading.Thread(target=resolve, daemon=True)
+    worker.start()
+    try:
+        addresses = result.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty:
+        return None
+    worker.join()
+    return addresses
+
+
+def _probe_sessions(addresses, auth, started, deadline, stagger):
+    outcomes = queue.Queue()
+    workers = []
+    targets = iter(_STUN_TARGETS)
+    pending = next(targets, None)
+    next_start = time.monotonic()
+    active = 0
+    concurrent_allowed = True
+    has_associated = False
+    cancel, wake = socket.socketpair()
+
+    def run(target):
+        outcomes.put(_probe_target(addresses, auth, target, deadline, cancel))
+
+    with cancel, wake:
+        try:
+            while True:
+                try:
+                    status, received = outcomes.get_nowait()
+                except queue.Empty:
+                    now = time.monotonic()
+                    if now >= deadline or (not active and pending is None):
+                        return None
+                    can_start = pending is not None and (concurrent_allowed or not active)
+                    if can_start and now >= next_start:
+                        worker = threading.Thread(target=run, args=(pending,))
+                        worker.start()
+                        workers.append(worker)
+                        active += 1
+                        pending = next(targets, None)
+                        next_start = now + stagger
+                        continue
+                    wait_until = min(deadline, next_start) if can_start else deadline
+                    try:
+                        status, received = outcomes.get(timeout=wait_until - now)
+                    except queue.Empty:
+                        continue
+                active -= 1
+                if status == "success":
+                    return (received - started) * 1000.0
+                if status == "protocol":
+                    return None
+                if status == "transport":
+                    if not active and not has_associated:
+                        return None
+                    if active:
+                        # A proxy may limit concurrent connections. Continue one at a time.
+                        concurrent_allowed = False
+                    elif not concurrent_allowed:
+                        next_start = time.monotonic()
+                if status == "target":
+                    has_associated = True
+                    next_start = time.monotonic()
+        finally:
+            # EOF wakes all workers at once; they close their own sockets.
+            wake.close()
+            for worker in workers:
+                worker.join()
+
+
+def _wait(deadline, cancel, readers=(), writer=None, connecting=False):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _WaitExpired
+    writable = [] if writer is None else [writer]
+    ready, written, failed = select.select(
+        [cancel, *readers], writable, writable if connecting else [], remaining,
+    )
+    if cancel in ready:
+        raise _ProbeStopped
+    if not (ready or written or failed) or time.monotonic() >= deadline:
+        raise _WaitExpired
+    return ready
+
+
+def _connect(addresses, deadline, cancel):
+    for index, (family, kind, protocol, _, address) in enumerate(addresses):
+        now = time.monotonic()
+        if now >= deadline:
+            raise _WaitExpired
+        if select.select([cancel], [], [], 0)[0]:
+            raise _ProbeStopped
+        # An unresponsive address must leave part of the deadline for the rest.
+        remaining_addresses = len(addresses) - index
+        connect_deadline = min(deadline, now + (deadline - now) / remaining_addresses)
+        try:
+            tcp = socket.socket(family, kind, protocol)
+        except OSError:
+            continue
+        try:
+            tcp.setblocking(False)
+            try:
+                tcp.connect(address)
+            except BlockingIOError:
+                _wait(connect_deadline, cancel, writer=tcp, connecting=True)
+                if tcp.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    raise OSError("SOCKS5 connect failed")
+        except (OSError, _WaitExpired):
+            tcp.close()
+            continue
+        except _ProbeStopped:
+            tcp.close()
+            raise
+        return tcp
+    if time.monotonic() >= deadline:
+        raise _WaitExpired
+    raise OSError("SOCKS5 connect failed")
+
+
+def _associate(tcp, auth, deadline, cancel):
+    def send(data):
+        while data:
+            _wait(deadline, cancel, writer=tcp)
+            size = tcp.send(data)
+            if not size:
+                raise OSError("SOCKS5 control connection closed")
+            data = data[size:]
+
+    def read(length):
+        data = bytearray()
+        while len(data) < length:
+            _wait(deadline, cancel, readers=(tcp,))
+            chunk = tcp.recv(length - len(data))
+            if not chunk:
+                raise OSError("SOCKS5 control connection closed")
+            data.extend(chunk)
+        return data
+
+    method = 2 if auth else 0
+    send(bytes([5, 1, method]))
+    if read(2) != bytes([5, method]):
+        raise _ProtocolRejected("SOCKS5 authentication method rejected")
+    if auth:
+        send(auth)
+        if read(2) != b"\x01\x00":
+            raise _ProtocolRejected("SOCKS5 auth failed")
+    send(_ASSOCIATE_REQUEST)
+    header = read(4)
+    if header[:3] != b"\x05\x00\x00":
+        raise _ProtocolRejected("invalid or refused SOCKS5 UDP_ASSOCIATE")
+    if header[3] == 1:
+        family, size = socket.AF_INET, 4
+    elif header[3] == 4:
+        family, size = socket.AF_INET6, 16
+    else:
+        raise _ProtocolRejected("unsupported SOCKS5 UDP relay address type")
+    address = read(size)
+    port, = struct.unpack("!H", read(2))
+    if not any(address):
+        peer = tcp.getpeername()
+        family, relay = tcp.family, (peer[0], port, *peer[2:])
+    else:
+        relay = (socket.inet_ntop(family, address), port)
+    if family == socket.AF_INET6:
+        mapped = ipaddress.IPv6Address(relay[0]).ipv4_mapped
+        if mapped is not None:
+            return socket.AF_INET, (str(mapped), port)
+    return family, relay
+
+
+def _probe_target(addresses, auth, target, deadline, cancel):
+    failure = "transport"
+    try:
+        with _connect(addresses, deadline, cancel) as tcp:
+            family, relay = _associate(tcp, auth, deadline, cancel)
+            failure = "target"
+            domain, port = target
+            domain = domain.encode()
+            if not (0 < len(domain) <= 255 and 0 < port <= 65535 and relay[1]):
+                return failure, None
+            txn = secrets.token_bytes(12)
+            request = (bytes([0, 0, 0, 3, len(domain)]) + domain + struct.pack("!H", port)
+                       + b"\x00\x01\x00\x00" + _STUN_MAGIC + txn)
+            with socket.socket(family, socket.SOCK_DGRAM) as udp:
+                udp.setblocking(False)
+                udp.connect(relay)
+                _wait(deadline, cancel, writer=udp)
+                udp.send(request)
+                while True:
+                    if tcp in _wait(deadline, cancel, readers=(tcp, udp)):
+                        return failure, None
+                    if _valid_stun_reply(udp.recv(65535), txn):
+                        received = time.monotonic()
+                        if received < deadline:
+                            return "success", received
+                        raise _WaitExpired
+    except (_ProbeStopped, _WaitExpired):
+        return "deadline", None
+    except _ProtocolRejected:
+        return "protocol", None
+    except OSError:
+        return failure, None
+
+
+def _valid_stun_reply(packet, txn):
+    if len(packet) < 4 or packet[:3] != b"\x00\x00\x00":
+        return False
+    atyp = packet[3]
+    if atyp == 1:
+        offset = 10
+    elif atyp == 4:
+        offset = 22
+    elif atyp == 3 and len(packet) >= 5 and packet[4]:
+        offset = 7 + packet[4]
+    else:
+        return False
+    stun = packet[offset:]
+    if (len(stun) < 20 or stun[:2] != b"\x01\x01"
+            or stun[4:8] != _STUN_MAGIC or stun[8:20] != txn):
+        return False
+    length, = struct.unpack_from("!H", stun, 2)
+    if length % 4 or len(stun) != 20 + length:
+        return False
+
+    offset = 20
+    mapped = False
+    while offset < len(stun):
+        if len(stun) - offset < 4:
+            return False
+        kind, size = struct.unpack_from("!HH", stun, offset)
+        value = offset + 4
+        offset = value + ((size + 3) & ~3)
+        if offset > len(stun):
+            return False
+        if kind in (0x0001, 0x0020):
+            if (stun[value + 1:value + 2], size) not in ((b"\x01", 8), (b"\x02", 20)):
+                return False
+            mapped = True
+    return mapped

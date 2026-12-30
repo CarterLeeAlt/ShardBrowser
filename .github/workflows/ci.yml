@@ -104,8 +104,15 @@ jobs:
         working-directory: sdks/node
         run: npm run build
 
+      - name: Test Node SDK
+        working-directory: sdks/node
+        run: npm test
+
       - name: Compile Python SDK source
         run: python -m compileall -q sdks/python/shardx
+
+      - name: Test Python SDK
+        run: python -X utf8 -m unittest discover -s sdks/python/tests -p "test_*.py" -v
 
       - name: Check generated taskbar font tables
         run: python -X utf8 scripts/generate_pixel_font_tables.py --check
